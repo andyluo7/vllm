@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -281,6 +282,7 @@ _AITER_ACTIVATION_NAMES = {
     MoEActivation.SWIGLUOAI: "swiglu",
     MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
     MoEActivation.SITU: "situ",
+    MoEActivation.RELU2_NO_MUL: "relu2",
 }
 
 
@@ -459,6 +461,9 @@ def rocm_aiter_fused_experts(
             if rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
             else GateMode.SEPARATED.value
         )
+    elif activation == MoEActivation.RELU2_NO_MUL:
+        # AITER's gate-only ReLU² stage 1 only takes the separated layout.
+        gate_mode = GateMode.SEPARATED.value
     elif gate_mode_override is not None:
         gate_mode = gate_mode_override
     elif activation_interleave is not None:
@@ -655,12 +660,37 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         else:
             num_local_tokens = None
 
+        num_tokens, top_k = topk_ids.shape
+        hooked = self._uses_post_gemm2_hook(num_tokens)
+        if hooked:
+            if apply_router_weight_on_input:
+                raise NotImplementedError(
+                    "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                    "support router weights on the input."
+                )
+            # AITER's stage 2 sums the top-k routes. Run every route as its own
+            # top-1 row with weight 1 so that GEMM2 leaves one unweighted row
+            # per route, in route-major order, for the hook to reduce.
+            route_states = hidden_states.repeat_interleave(top_k, dim=0)
+            route_ids = topk_ids.reshape(-1, 1)
+            route_weights = torch.ones(
+                route_ids.shape, dtype=torch.float32, device=route_ids.device
+            )
+            if num_local_tokens is not None:
+                num_local_tokens = num_local_tokens * top_k
+        else:
+            route_states, route_ids, route_weights = (
+                hidden_states,
+                topk_ids,
+                topk_weights,
+            )
+
         result = rocm_aiter_fused_experts(
-            hidden_states=hidden_states,
+            hidden_states=route_states,
             w1=w1,
             w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
+            topk_weights=route_weights,
+            topk_ids=route_ids,
             activation=activation,
             apply_router_weight_on_input=apply_router_weight_on_input,
             expert_mask=expert_map,
@@ -673,7 +703,18 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
             **self._extra_fused_moe_kwargs(),
         )
-        _write_moe_output(output, result)
+        if not hooked:
+            _write_moe_output(output, result)
+            return
+        unfinalized = route_major_moe_output(
+            result.view(num_tokens, top_k, -1), topk_weights, topk_ids, None
+        )
+        if expert_map is not None:
+            # AITER takes the 0/1 expert mask, not the -1/local-slot map, so
+            # mark the routes to other ranks here. AITER leaves their rows zero.
+            remote = expert_map[topk_ids.clamp(min=0)] == 0
+            unfinalized.expanded_idx_to_permuted_idx.masked_fill_(remote, -1)
+        self._run_post_gemm2_hook(unfinalized, output)
 
 
 class AiterUnquantizedExperts(AiterExperts):
@@ -876,6 +917,16 @@ class AiterMxfp4Experts(AiterExperts):
             if executed_key == kMxfp8Dynamic and not fixed_mxfp8:
                 return False, "this model or layout keeps its AITER activation policy"
         return True, None
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return AiterExperts._supports_activation(activation) or (
+            activation == MoEActivation.RELU2_NO_MUL
+        )
 
     def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)

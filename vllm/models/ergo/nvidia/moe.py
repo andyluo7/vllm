@@ -44,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
@@ -248,16 +249,23 @@ class ErgoMoE(nn.Module):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        hookable = (
+        hookable: tuple[type, ...] = (
             DeepGemmExperts,
             MarlinExperts,
             TritonExperts,
             TrtLlmMxfp4ExpertsModularBase,
         )
+        if current_platform.is_rocm():
+            from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+                AiterMxfp4Experts,
+            )
+
+            hookable += (AiterMxfp4Experts,)
         if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Marlin, Triton or TRTLLM-Gen MXFP4 experts; got "
+                "DeepGEMM, Marlin, Triton, TRTLLM-Gen MXFP4 or AITER MXFP4 "
+                "experts; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
@@ -284,7 +292,8 @@ class ErgoMoE(nn.Module):
             False,
             output,
             topk_ids=unfinalized.topk_ids,
-            expert_map=routed_experts.expert_map,
+            # The -1/local-slot map, also under AITER's 0/1 expert mask.
+            expert_map=routed_experts._expert_map,
             permuted_idx=permuted_idx,
             round_routes=True,
         )
