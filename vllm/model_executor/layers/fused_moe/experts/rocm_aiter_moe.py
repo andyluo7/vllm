@@ -550,6 +550,56 @@ def route_major_permute_map(
     return out
 
 
+@triton.jit
+def _local_expert_ids_kernel(
+    topk_ids_ptr,
+    expert_map_ptr,
+    out_ptr,
+    num_routes,
+    HAS_EXPERT_MAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_range = offs < num_routes
+    ids = tl.load(topk_ids_ptr + offs, mask=in_range, other=-1)
+    if HAS_EXPERT_MAP:
+        local = tl.load(expert_map_ptr + tl.where(ids >= 0, ids, 0), mask=in_range)
+        ids = tl.where(ids >= 0, local, -1)
+    tl.store(out_ptr + offs, ids.to(tl.int32), mask=in_range)
+
+
+def local_expert_ids(
+    topk_ids: torch.Tensor, expert_map: torch.Tensor | None
+) -> torch.Tensor:
+    """Global expert ids -> this rank's local slots through the -1/local-slot
+    `expert_map`, -1 for padding and remote routes, in one launch."""
+    topk_ids = topk_ids.contiguous()
+    out = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
+    num_routes = topk_ids.numel()
+    block = 1024
+    _local_expert_ids_kernel[(triton.cdiv(num_routes, block),)](
+        topk_ids,
+        topk_ids if expert_map is None else expert_map,
+        out,
+        num_routes,
+        HAS_EXPERT_MAP=expert_map is not None,
+        BLOCK=block,
+    )
+    return out
+
+
+@lru_cache(maxsize=1)
+def _amd_kernels_relu2_norm_experts():
+    """amd-kernels' FlyDSL ReLU² MXFP4 experts with the per-expert output
+    RMSNorm fused into their combine (hidden 8192, per-rank intermediate 4096,
+    top 8), or None when the package is not installed."""
+    try:
+        from amd_kernels.moe import mxfp4_relu2_norm_h8192_i4096_e32_top8 as pkg
+    except ImportError:
+        return None
+    return pkg
+
+
 # Routes per call where MXFP8 activations beat bf16 on gfx950 at Ergo's
 # per-rank shapes: below, the quantization costs more than the FP8 GEMMs save
 # (0.7x at 8-64 routes); above, bf16 at block_m 64 catches up (1.02x at 32K).
@@ -855,6 +905,30 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         if hooked and self._splits_relu2_routes(
             hidden_states, activation, a1q_scale, num_local_tokens
         ):
+            if self._fuses_relu2_rmsnorm(
+                hidden_states, w1, topk_weights, num_tokens, top_k, output
+            ):
+                logger.info_once(
+                    "Running ReLU² MXFP4 experts with their output RMSNorm "
+                    "fused (amd-kernels)."
+                )
+                assert self.post_gemm2_rmsnorm is not None
+                scales, local_map, eps = self.post_gemm2_rmsnorm()
+                pkg = _amd_kernels_relu2_norm_experts()
+                weights = pkg.ExpertWeights.from_shuffled(
+                    w1, self.quant_config.w1_scale, w2, self.quant_config.w2_scale
+                )
+                pkg.mxfp4_experts(
+                    hidden_states,
+                    None,
+                    weights,
+                    topk_weights,
+                    local_expert_ids(topk_ids, local_map),
+                    scales,
+                    eps,
+                    out=output,
+                )
+                return
             logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
             # Experts trained on MXFP8 activations run them where the FP8
             # GEMMs pay for the quantization; small batches keep bf16.
@@ -916,6 +990,38 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             _write_moe_output(output, result)
             return
         self._finalize_routes(result, topk_weights, topk_ids, expert_map, output)
+
+    def _fuses_relu2_rmsnorm(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        topk_weights: torch.Tensor,
+        num_tokens: int,
+        top_k: int,
+        output: torch.Tensor,
+    ) -> bool:
+        """Whether amd-kernels' experts can run the routes and the
+        per-expert-norm finalize the hook would (MXFP8 activations, which the
+        experts were trained on)."""
+        if self.post_gemm2_rmsnorm is None:
+            return False
+        pkg = _amd_kernels_relu2_norm_experts()
+        if pkg is None:
+            return False
+        host = pkg.host
+        return (
+            self.moe_config.qat_activation_key == kMxfp8Dynamic
+            and hidden_states.shape[1] == host.H
+            and hidden_states.is_contiguous()
+            and w1.shape[1] == host.I
+            and w1.shape[-1] * 2 == host.H
+            and 1 <= w1.shape[0] <= host.NE_MAX
+            and top_k == host.TOPK
+            and 1 <= num_tokens <= host.MAX_TOKENS
+            and topk_weights.dtype == torch.float32
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+        )
 
     def _splits_relu2_routes(
         self,
