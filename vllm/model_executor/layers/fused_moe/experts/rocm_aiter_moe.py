@@ -509,9 +509,19 @@ def rocm_aiter_fused_experts(
     )
 
 
-def _relu2_routes_block_m(num_routes: int) -> int:
+# Routes per call where MXFP8 activations beat bf16 on gfx950 at Ergo's
+# per-rank shapes: below, the quantization costs more than the FP8 GEMMs save
+# (0.7x at 8-64 routes); above, bf16 at block_m 64 catches up (1.02x at 32K).
+_RELU2_MXFP8_ROUTES = (512, 16384)
+
+
+def _relu2_routes_block_m(num_routes: int, mxfp8: bool) -> int:
     # Fastest CK-Tile block_m at Ergo's per-rank shapes on gfx950 (32 of 256
     # experts, hidden 8192, intermediate 4096); block_m 128 is not supported.
+    # The FP8-activation instances only cover 32 and 64, and 64 returns wrong
+    # results (AITER 0.1.29.post1).
+    if mxfp8:
+        return 32
     return 16 if num_routes < 2048 else 32 if num_routes < 8192 else 64
 
 
@@ -523,9 +533,11 @@ def rocm_aiter_relu2_mxfp4_routes(
     w2_scale: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_mask: torch.Tensor | None,
+    mxfp8: bool = False,
 ) -> torch.Tensor:
     """One unweighted GEMM2 row per route, `[num_tokens * top_k, hidden]`, for
-    gate-only ReLU² MXFP4 experts with bf16 activations.
+    gate-only ReLU² MXFP4 experts with bf16 activations, or MXFP8 ones when
+    `mxfp8` is set (both stages' inputs quantized per 32 elements).
 
     Stage 1 runs on the unexpanded input with the top-k sort and writes the
     `[num_tokens, top_k, intermediate]` activations. Stage 2 runs on them
@@ -539,11 +551,12 @@ def rocm_aiter_relu2_mxfp4_routes(
         get_inter_dim,
         moe_sorting,
     )
+    from aiter.ops.quant import fused_dynamic_mxfp8_quant_moe_sort
 
     num_tokens, top_k = topk_ids.shape
     _, hidden_size, inter_dim = get_inter_dim(w1.shape, w2.shape)
     num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
-    block_m = _relu2_routes_block_m(num_tokens * top_k)
+    block_m = _relu2_routes_block_m(num_tokens * top_k, mxfp8)
     topk_ids = topk_ids.to(torch.int32)
     ones = torch.ones(
         num_tokens, top_k, dtype=torch.float32, device=hidden_states.device
@@ -559,6 +572,16 @@ def rocm_aiter_relu2_mxfp4_routes(
         expert_mask=expert_mask,
         accumulate=False,
     )
+    a1, a1_scale = hidden_states, None
+    if mxfp8:
+        a1, a1_scale = fused_dynamic_mxfp8_quant_moe_sort(
+            hidden_states,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=num_tokens,
+            topk=top_k,
+            block_size=block_m,
+        )
     act = torch.empty(
         num_tokens,
         top_k,
@@ -567,7 +590,7 @@ def rocm_aiter_relu2_mxfp4_routes(
         device=hidden_states.device,
     )
     cktile_moe_stage1(
-        hidden_states,
+        a1,
         w1,
         w2,
         sorted_ids,
@@ -576,7 +599,7 @@ def rocm_aiter_relu2_mxfp4_routes(
         act,
         top_k,
         block_m,
-        None,
+        a1_scale,
         w1_scale,
         activation=ActivationType.Relu2,
         dtype=hidden_states.dtype,
@@ -591,8 +614,18 @@ def rocm_aiter_relu2_mxfp4_routes(
         block_size=block_m,
         expert_mask=expert_mask,
     )
+    a2, a2_scale = act.view(num_tokens * top_k, inter_dim), None
+    if mxfp8:
+        a2, a2_scale = fused_dynamic_mxfp8_quant_moe_sort(
+            a2,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=num_tokens * top_k,
+            topk=1,
+            block_size=block_m,
+        )
     cktile_moe_stage2(
-        act.view(num_tokens * top_k, 1, inter_dim),
+        a2.view(num_tokens * top_k, 1, inter_dim),
         w1,
         w2,
         sorted_ids,
@@ -601,7 +634,7 @@ def rocm_aiter_relu2_mxfp4_routes(
         routes,
         1,
         w2_scale,
-        None,
+        a2_scale,
         block_m,
         activation=ActivationType.Relu2,
         sorted_weights=sorted_weights,
@@ -771,6 +804,13 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             hidden_states, activation, a1q_scale, num_local_tokens
         ):
             logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
+            # Experts trained on MXFP8 activations run them where the FP8
+            # GEMMs pay for the quantization; small batches keep bf16.
+            min_routes, max_routes = _RELU2_MXFP8_ROUTES
+            mxfp8 = (
+                self.moe_config.qat_activation_key == kMxfp8Dynamic
+                and min_routes <= num_tokens * top_k < max_routes
+            )
             routes = rocm_aiter_relu2_mxfp4_routes(
                 hidden_states,
                 w1,
@@ -779,6 +819,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
                 self.quant_config.w2_scale,
                 topk_ids,
                 expert_map,
+                mxfp8=mxfp8,
             )
             self._finalize_routes(routes, topk_weights, topk_ids, expert_map, output)
             return
