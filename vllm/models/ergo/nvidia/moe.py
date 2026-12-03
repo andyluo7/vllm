@@ -118,7 +118,10 @@ class ErgoMoE(nn.Module):
         vllm_config: VllmConfig,
         config: ErgoConfig,
         prefix: str,
+        reduce_results: bool = True,
     ) -> None:
+        """`reduce_results` False: the routed and shared outputs are this TP
+        rank's partials (the sublayer boundary all-reduces them)."""
         super().__init__()
         hidden_size = config.hidden_size
         num_experts = config.num_experts
@@ -168,6 +171,7 @@ class ErgoMoE(nn.Module):
             routed_scale_mode=RoutedScaleMode.ROUTER,
             activation="relu2_no_mul",
             is_sequence_parallel=self.is_sequence_parallel,
+            reduce_results=reduce_results,
             ckpt_names=("up_proj", "down_proj", None),
             router_logits_dtype=torch.float32,
             enable_eplb=enable_eplb,
@@ -237,7 +241,7 @@ class ErgoMoE(nn.Module):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
-            reduce_results=not self.tp_experts,
+            reduce_results=reduce_results and not self.tp_experts,
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
@@ -312,6 +316,7 @@ class ErgoMoE(nn.Module):
         experts.post_gemm2_hook = self._finalize_routes
         if not self.tp_experts:
             # Whole expert rows: kernels may fuse the per-expert norm.
+            self._expert_offset = self._contiguous_expert_offset()
             experts.post_gemm2_rmsnorm = self._finalize_norm
         if self.use_fused_ep:
             self._init_fused_ep(experts)
@@ -332,10 +337,12 @@ class ErgoMoE(nn.Module):
         self._fused_ep_norm_scale = get_ep_group().all_gather(
             routed_experts.expert_output_norm_scale.data.contiguous(), dim=0
         )
+        self._fused_ep_fp8_return = envs.VLLM_ROCM_ERGO_FUSED_EP_FP8_RETURN
         self._fused_ep = expert_parallel(
             moe_parallel.ep_size,
             self.n_local_physical_experts,
             self._fused_ep_weights,
+            self._fused_ep_fp8_return,
         )
         logger.info_once(
             "Running Ergo's routed experts as one fused expert-parallel "
@@ -375,16 +382,38 @@ class ErgoMoE(nn.Module):
             self.eps,
             out=torch.empty_like(hidden_states),
             rows_hint=mean_tokens,
+            fp8_return=self._fused_ep_fp8_return,
         )
 
-    def _finalize_norm(self) -> tuple[torch.Tensor, torch.Tensor | None, float]:
-        """`_finalize_routes`' scales, -1/local-slot expert map and eps."""
+    def _finalize_norm(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, float, int | None]:
+        """`_finalize_routes`' scales, -1/local-slot expert map and eps, and the
+        first global id of this rank's experts when they are one contiguous
+        block in slot order (kernels then take the router's global ids)."""
         routed_experts = self.experts.routed_experts
         return (
             routed_experts.expert_output_norm_scale,
             routed_experts._expert_map,
             self.eps,
+            self._expert_offset,
         )
+
+    def _contiguous_expert_offset(self) -> int | None:
+        expert_map = self.experts.routed_experts._expert_map
+        if self.experts.routed_experts.moe_config.moe_parallel_config.enable_eplb:
+            return None
+        if expert_map is None:
+            return 0
+        slots = expert_map.tolist()
+        n = self.n_local_physical_experts
+        if 0 not in slots:
+            return None
+        first = slots.index(0)
+        local = [s for s in slots if s >= 0]
+        if slots[first : first + n] != list(range(n)) or len(local) != n:
+            return None
+        return first
 
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor

@@ -913,7 +913,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
                     "fused (amd-kernels)."
                 )
                 assert self.post_gemm2_rmsnorm is not None
-                scales, local_map, eps = self.post_gemm2_rmsnorm()
+                scales, local_map, eps, expert_offset = self.post_gemm2_rmsnorm()
                 pkg = _amd_kernels_relu2_norm_experts()
                 weights = pkg.ExpertWeights.from_shuffled(
                     w1, self.quant_config.w1_scale, w2, self.quant_config.w2_scale
@@ -923,10 +923,13 @@ class AiterExperts(mk.FusedMoEExpertsModular):
                     None,
                     weights,
                     topk_weights,
-                    local_expert_ids(topk_ids, local_map),
+                    topk_ids
+                    if expert_offset is not None
+                    else local_expert_ids(topk_ids, local_map),
                     scales,
                     eps,
                     out=output,
+                    expert_offset=expert_offset or 0,
                 )
                 return
             logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")

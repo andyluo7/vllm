@@ -31,7 +31,9 @@ def amd_kernels_fused_ep():
 _EXPERT_PARALLEL: dict[int, object] = {}
 
 
-def expert_parallel(world: int, epr: int, warm_up_weights) -> object:
+def expert_parallel(
+    world: int, epr: int, warm_up_weights, fp8_return: bool = False
+) -> object:
     """The process' `ExpertParallel`, shared by every layer (calls run one at a
     time). A collective on first use: every EP rank creates it and runs every
     kernel variant once, before graph capture."""
@@ -46,7 +48,7 @@ def expert_parallel(world: int, epr: int, warm_up_weights) -> object:
             torch.device("cuda", device_index),
             epr=epr,
         )
-        ep.warm_up(warm_up_weights)
+        ep.warm_up(warm_up_weights, fp8_return=fp8_return)
         _EXPERT_PARALLEL[device_index] = ep
     assert (ep.world, ep.epr) == (world, epr)
     return ep

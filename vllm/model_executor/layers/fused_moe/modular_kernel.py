@@ -578,7 +578,7 @@ class FusedMoEExperts(ABC):
     # `[local experts, hidden]` fp32 scales, the -1/local-slot expert map (or
     # None) and eps, so that experts able to fuse that finalize may skip the hook.
     post_gemm2_rmsnorm: (
-        Callable[[], tuple[torch.Tensor, torch.Tensor | None, float]] | None
+        Callable[[], tuple[torch.Tensor, torch.Tensor | None, float, int | None]] | None
     ) = None
 
     def __init__(

@@ -11,6 +11,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -24,13 +25,35 @@ from vllm.model_executor.models.interfaces import (
     SupportsEagle3,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from ..configs import ErgoConfig
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
+from .ops.fused_ar_norm import allreduce_residual_norm, amd_kernels_boundary
+from .ops.fused_ar_norm import warm_up as warm_up_fused_ar_norm
 from .ops.norm import residual_norm
+
+
+def _fused_ar_norm(vllm_config: VllmConfig) -> bool:
+    """Whether the TP8 all-reduces run inside the sublayer boundary kernel."""
+    parallel_config = vllm_config.parallel_config
+    if not envs.VLLM_ROCM_ERGO_FUSED_AR_NORM:
+        return False
+    reason = None
+    if not current_platform.is_rocm() or amd_kernels_boundary() is None:
+        reason = "it needs ROCm and the amd-kernels package"
+    elif parallel_config.tensor_parallel_size != 8:
+        reason = "it needs tensor parallelism over exactly 8 ranks"
+    elif not parallel_config.enable_expert_parallel:
+        reason = "it needs expert parallelism (whole expert rows per rank)"
+    elif parallel_config.use_sequence_parallel_moe:
+        reason = "sequence-parallel MoE is not supported"
+    if reason is not None:
+        raise ValueError(f"VLLM_ROCM_ERGO_FUSED_AR_NORM=1, but {reason}.")
+    return True
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -46,6 +69,11 @@ class ErgoDecoderLayer(nn.Module):
         eps = config.rms_norm_eps
         quant_config = vllm_config.quant_config
         linear_quant_config = non_expert_linear_quant_config(quant_config)
+        # The post-FFN boundary of MoE layers all-reduces the routed and shared
+        # partials itself (`fused`); the post-attention one, a single input,
+        # keeps the all-reduce of `wo`, which the fused kernel does not beat.
+        fused = _fused_ar_norm(vllm_config) and config.is_moe_layer(layer_id)
+        self._ffn_boundary = allreduce_residual_norm if fused else residual_norm
         self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.attention = ErgoAttention(
             config,
@@ -65,6 +93,7 @@ class ErgoDecoderLayer(nn.Module):
                 vllm_config,
                 config,
                 prefix=f"{prefix}.feed_forward",
+                reduce_results=not fused,
             )
         else:
             self.feed_forward = ErgoMLP(
@@ -74,6 +103,14 @@ class ErgoDecoderLayer(nn.Module):
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
+
+    def process_weights_after_loading(self) -> None:
+        if self._ffn_boundary is allreduce_residual_norm:
+            warm_up_fused_ar_norm(
+                self.post_ffn_norm.weight.device,
+                self.feed_forward.shared_expert_output_norm.scale,
+                self.post_ffn_norm.variance_epsilon,
+            )
 
     def forward(
         self,
@@ -99,7 +136,7 @@ class ErgoDecoderLayer(nn.Module):
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         else:
             ffn_output = self.feed_forward(ffn_input)
-        return residual_norm(
+        return self._ffn_boundary(
             ffn_output,
             residual,
             self.post_ffn_norm.weight,

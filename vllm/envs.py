@@ -156,6 +156,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
     VLLM_ROCM_ERGO_FUSED_EP: bool = False
+    VLLM_ROCM_ERGO_FUSED_EP_FP8_RETURN: bool = False
+    VLLM_ROCM_ERGO_FUSED_AR_NORM: bool = False
     VLLM_FP8_MOE_REQUANT: Literal["none", "mxfp4"] = "none"
     VLLM_FP8_MOE_REQUANT_ACT: Literal["a8w4", "a4w4", "a16w4"] = "a8w4"
     VLLM_ROCM_AITER_MOE_DISPATCH_POLICY: int = 0
@@ -1409,6 +1411,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reduce-scatter dispatch. Needs DP = EP (2, 4 or 8) and MXFP4 experts.
     "VLLM_ROCM_ERGO_FUSED_EP": lambda: (
         os.getenv("VLLM_ROCM_ERGO_FUSED_EP", "0").lower() in ("true", "1")
+    ),
+    # With VLLM_ROCM_ERGO_FUSED_EP: the expert outputs travel back to the
+    # token's rank as MXFP8 rather than bf16 (half the return bytes).
+    "VLLM_ROCM_ERGO_FUSED_EP_FP8_RETURN": lambda: (
+        os.getenv("VLLM_ROCM_ERGO_FUSED_EP_FP8_RETURN", "0").lower() in ("true", "1")
+    ),
+    # Ergo TP8 on ROCm: all-reduce the row-parallel partials inside the
+    # sublayer-boundary kernel (amd-kernels) instead of one all-reduce each.
+    "VLLM_ROCM_ERGO_FUSED_AR_NORM": lambda: (
+        os.getenv("VLLM_ROCM_ERGO_FUSED_AR_NORM", "0").lower() in ("true", "1")
     ),
     # Activation dtype for the Kimi-K3 SiTU MXFP4 MoE (AITER FlyDSL SiTUv2):
     # auto (= a4w4), a4w4, a8w4 or a16w4. Legacy 1/0 mean a4w4/a16w4.
