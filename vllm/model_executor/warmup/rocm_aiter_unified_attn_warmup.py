@@ -106,6 +106,25 @@ def _warm_layer(layer, batches, max_model_len, dtype, device) -> None:
     output = torch.empty(
         max_tokens, impl.num_heads, impl.head_size, dtype=dtype, device=device
     )
+    if impl._long_prefill_flash_attention(query, key_cache):
+        # Load the FP8 flash attention module that long prefill chunks take.
+        from aiter import flash_attn_varlen_fp8_pertensor_func
+
+        cu_seqlens = torch.tensor([0, 128], dtype=torch.int32, device=device)
+        flash_attn_varlen_fp8_pertensor_func(
+            query[:128],
+            key_cache[: cdiv(128, block_size)].flatten(0, 1)[:128],
+            value_cache[: cdiv(128, block_size)].flatten(0, 1)[:128],
+            layer._q_scale.reshape(1),
+            layer._k_scale.reshape(1),
+            layer._v_scale.reshape(1),
+            cu_seqlens,
+            cu_seqlens,
+            128,
+            128,
+            causal=True,
+            softmax_scale=impl.scale,
+        )
     for query_lens, key_len in batches:
         num_seqs = len(query_lens)
         num_tokens = sum(query_lens)
