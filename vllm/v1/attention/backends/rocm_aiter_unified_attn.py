@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
+from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
@@ -48,9 +49,47 @@ def _kv_connector_enabled() -> bool:
     return kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance
 
 
+# From this many query tokens, a sequence's prefill chunk over full
+# (unwindowed) FP8 attention runs faster through AITER's FP8 flash attention on
+# a gathered contiguous K/V copy: 1.23-1.26x at 16K-32K tokens over 32K-384K
+# keys on MI350X, gather included, vs 0.87x at 8K.
+_LONG_PREFILL_QUERY_LEN = 12288
+
+
+@dataclass
+class RocmAiterUnifiedAttentionMetadata(RocmAttentionMetadata):
+    # Set when the batch ends in the only sequences with long prefill chunks:
+    # the query start of each of them (and of the batch's end), and the
+    # longest query of the sequences before them.
+    long_prefill_starts: list[int] | None = None
+    head_max_query_len: int = 0
+
+
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> RocmAiterUnifiedAttentionMetadata:
+        base = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        metadata = RocmAiterUnifiedAttentionMetadata(**vars(base))
+        if base.max_query_len >= _LONG_PREFILL_QUERY_LEN:
+            num_reqs = common_attn_metadata.num_reqs
+            starts = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
+            long = (starts.diff() >= _LONG_PREFILL_QUERY_LEN).tolist()
+            first = num_reqs
+            while first > 0 and long[first - 1]:
+                first -= 1
+            if first < num_reqs and not any(long[:first]):
+                metadata.long_prefill_starts = starts[first:].tolist()
+                metadata.head_max_query_len = (
+                    int(starts[: first + 1].diff().max()) if first else 0
+                )
+        return metadata
 
     def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
         pass
@@ -283,6 +322,80 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             shuffled_kv_cache=self._use_shuffle_kv,
         )
 
+    def _long_prefill_flash_attention(
+        self, query: torch.Tensor, key_cache: torch.Tensor
+    ) -> bool:
+        """Whether a long prefill chunk can take FP8 flash attention: full
+        attention on FP8 query and cache, nothing the flash kernel lacks."""
+        return (
+            query.dtype == self.fp8_dtype
+            and key_cache.dtype == self.fp8_dtype
+            and self.sliding_window == (-1, -1)
+            and self.sinks is None
+            and self.alibi_slopes is None
+            and not self.logits_soft_cap
+            and not self._use_shuffle_kv
+        )
+
+    def _attention_with_long_prefill(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: RocmAiterUnifiedAttentionMetadata,
+    ) -> None:
+        """Unified attention for the sequences before the long prefill chunks,
+        and AITER's FP8 flash attention for each long chunk over a gathered
+        contiguous copy of its sequence's K/V."""
+        starts = attn_metadata.long_prefill_starts
+        assert starts is not None
+        num_reqs = attn_metadata.seq_lens.shape[0]
+        first = num_reqs - (len(starts) - 1)
+        if first:
+            self.causal_attention(
+                layer,
+                query[: starts[0]],
+                key_cache,
+                value_cache,
+                output[: starts[0]],
+                attn_metadata.query_start_loc[: first + 1],
+                attn_metadata.head_max_query_len,
+                attn_metadata.seq_lens[:first],
+                attn_metadata.max_seq_len,
+                attn_metadata.block_table[:first],
+            )
+        from aiter import flash_attn_varlen_fp8_pertensor_func
+
+        block_size = key_cache.shape[1]
+        num_blocks = (attn_metadata.max_seq_len + block_size - 1) // block_size
+        for req, (start, end) in enumerate(zip(starts, starts[1:]), first):
+            blocks = attn_metadata.block_table[req, :num_blocks].long()
+            keys = key_cache.index_select(0, blocks).flatten(0, 1)
+            values = value_cache.index_select(0, blocks).flatten(0, 1)
+            seq_len = attn_metadata.seq_lens[req : req + 1]
+            cu_seqlens_k = torch.cat([seq_len.new_zeros(1), seq_len])
+            cu_seqlens_q = torch.tensor(
+                [0, end - start], dtype=torch.int32, device=query.device
+            )
+            output[start:end].copy_(
+                flash_attn_varlen_fp8_pertensor_func(
+                    query[start:end],
+                    keys,
+                    values,
+                    layer._q_scale.reshape(1),
+                    layer._k_scale.reshape(1),
+                    layer._v_scale.reshape(1),
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    end - start,
+                    attn_metadata.max_seq_len,
+                    causal=True,
+                    softmax_scale=self.scale,
+                )
+            )
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -357,7 +470,21 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
 
-        if attn_metadata.causal:
+        if (
+            attn_metadata.causal
+            and getattr(attn_metadata, "long_prefill_starts", None) is not None
+            and output_scale is None
+            and self._long_prefill_flash_attention(query, key_cache)
+        ):
+            self._attention_with_long_prefill(
+                layer,
+                query[:num_actual_tokens],
+                key_cache,
+                value_cache,
+                output[:num_actual_tokens],
+                attn_metadata,
+            )
+        elif attn_metadata.causal:
             self.causal_attention(
                 layer,
                 query[:num_actual_tokens],
