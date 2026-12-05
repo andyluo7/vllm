@@ -160,7 +160,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
             )
         elif current_platform.is_rocm():
-            from vllm.platforms.rocm import get_cdna_version
+            from vllm.platforms.rocm import get_cdna_version, on_gfx950
 
             # 64 segments stay faster until the 16-segment grid has about two
             # programs per CU (measured on MI325X, 304 CUs).
@@ -168,6 +168,13 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 self.max_seqs_64_segments = (
                     2 * current_platform.num_compute_units() - 1
                 ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
+            # On gfx950 (8 q / 1 KV head, K=8 verify and DSpark draft blocks,
+            # 8k-512k context) 64 segments were up to 3.6x faster at 1..8
+            # requests and within 10% at 15, so stop at half the CUs.
+            elif on_gfx950():
+                self.max_seqs_64_segments = current_platform.num_compute_units() // (
+                    2 * NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
+                )
         headdim_padded = next_power_of_2(self.headdim)
         max_query_len_3d = 1
         speculative_config = vllm_config.speculative_config
