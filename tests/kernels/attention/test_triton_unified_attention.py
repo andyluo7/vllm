@@ -141,7 +141,8 @@ def _spy_reduce_segments(monkeypatch):
         (6, {"num_seqs": 1}, True),
         (8, {}, True),
         (9, {"num_seqs": 1}, False),
-        (5, {"causal": False}, False),
+        (5, {"causal": False}, True),
+        (9, {"causal": False, "num_seqs": 1}, False),
         (5, {"causal": "per_sequence"}, False),
         (5, {"threshold": 1}, False),
         (5, {"batch_invariant": True}, False),
@@ -176,10 +177,12 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
         (1, {}, True, True),
         (1, {"window_size": (-1, -1)}, True, False),
         (1, {"window_aware_segments": False}, True, False),
-        # Spec-decode verify still runs split-K, but with several queries.
-        (5, {}, True, False),
+        # Spec-decode verify and non-causal draft blocks split the window too,
+        # widened by the longest 3D query.
+        (5, {}, True, True),
+        (5, {"causal": False}, True, True),
         (1, {"threshold": 1}, False, False),
-        (1, {"causal": False}, True, False),
+        (1, {"causal": False}, True, True),
         (1, {"causal": "per_sequence"}, True, False),
         (1, {"mm_prefix": True}, True, False),
         (1, {"chunk_lookback": 1}, True, False),
@@ -189,8 +192,8 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
 def test_window_aware_segments_gate(
     monkeypatch, query_len, options, expect_3d, expect_window_segments
 ):
-    """Only plain causal sliding-window decode splits the window's tiles into
-    the split-K segments, and both kernels get the same segment layout."""
+    """Only plain sliding windows split the window's tiles into the split-K
+    segments, and both kernels get the same segment layout."""
     num_seqs = 2
     options = {"window_size": (1023, 0), **options}
     if options.get("causal") == "per_sequence":
@@ -208,9 +211,13 @@ def test_window_aware_segments_gate(
     )
     assert kernel["IS_3D"] is expect_3d
     assert kernel["WINDOW_SEGMENTS"] is expect_window_segments
+    margin = 0 if query_len == 1 else MAX_3D_QUERY_LEN - 1
+    assert kernel["WINDOW_MARGIN"] == (margin if expect_window_segments else 0)
     if expect_3d:
         assert reduce["WINDOW_SEGMENTS"] is expect_window_segments
-        assert reduce["SLIDING_WINDOW"] == (1024 if expect_window_segments else 0)
+        assert reduce["SLIDING_WINDOW"] == (
+            1024 + margin if expect_window_segments else 0
+        )
     else:
         assert reduce is None
 
@@ -446,6 +453,65 @@ def test_speculative_splitk_matches_reference(
         seq_threshold_3D=32,
     )
     assert len(reduce_grids) == 1
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("sliding_window", [None, 64, 1000])
+@pytest.mark.parametrize("query_len", [1, 5, MAX_3D_QUERY_LEN])
+def test_splitk_matches_2d_short_queries(causal, sliding_window, query_len):
+    """Split-K over the whole sequence or the window's tiles (non-causal draft
+    blocks, causal verification) matches the 2D kernel, with sequences shorter
+    than, around and well past the window."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 8, 1, 128, 16
+    kv_lens = [query_len, 70, 1003, 4100]
+    num_seqs = len(kv_lens)
+    query = torch.randn(num_seqs * query_len, num_heads, head_size).bfloat16()
+    num_blocks = 512
+    key_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size).bfloat16()
+    value_cache = torch.randn_like(key_cache)
+    max_blocks = triton.cdiv(max(kv_lens), block_size)
+    block_table = torch.randint(
+        0, num_blocks, (num_seqs, max_blocks), dtype=torch.int32
+    )
+    cu_seqlens_q = torch.arange(num_seqs + 1, dtype=torch.int32) * query_len
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+    window = (sliding_window - 1, 0) if sliding_window else (-1, -1)
+    rows = num_seqs * query_len
+
+    def run(**splitk):
+        out = torch.full_like(query, float("nan"))
+        unified_attention(
+            query,
+            key_cache,
+            value_cache,
+            out,
+            cu_seqlens_q,
+            query_len,
+            seqused_k,
+            max(kv_lens),
+            head_size**-0.5,
+            causal,
+            window,
+            block_table,
+            0.0,
+            None,
+            None,
+            None,
+            **splitk,
+        )
+        return out
+
+    reference = run()
+    splitk = run(
+        seq_threshold_3D=64,
+        num_par_softmax_segments=16,
+        softmax_segm_output=torch.empty(rows, num_heads, 16, head_size),
+        softmax_segm_max=torch.empty(rows, num_heads, 16),
+        softmax_segm_expsum=torch.empty(rows, num_heads, 16),
+    )
+    torch.testing.assert_close(splitk, reference, atol=2e-2, rtol=2e-2)
 
 
 def test_speculative_splitk_bf16_query_fp8_kv(monkeypatch):
