@@ -1021,7 +1021,8 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             and w1.shape[-1] * 2 == host.H
             and 1 <= w1.shape[0] <= host.NE_MAX
             and top_k == host.TOPK
-            and 1 <= num_tokens <= host.MAX_TOKENS
+            # prefill-size calls too where the package has them
+            and 1 <= num_tokens <= getattr(host, "MAX_CALL_TOKENS", host.MAX_TOKENS)
             and topk_weights.dtype == torch.float32
             and output.dtype == torch.bfloat16
             and output.is_contiguous()
