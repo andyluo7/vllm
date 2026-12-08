@@ -12,6 +12,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -149,6 +150,12 @@ class ErgoDecoderLayer(nn.Module):
         )
 
 
+# Compiled on ROCm only: there piecewise CUDA graphs cover the mixed
+# prefill-decode steps, which otherwise run eager.
+@support_torch_compile(
+    dynamic_arg_dims={"input_ids": 0, "positions": -1, "inputs_embeds": 0},
+    enable_if=lambda vllm_config: current_platform.is_rocm(),
+)
 class ErgoModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
