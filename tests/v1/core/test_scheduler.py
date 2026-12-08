@@ -1540,6 +1540,40 @@ def test_schedule_prefills_gating(has_running: bool):
     assert any(r.req_id == "new0" for r in output.scheduled_new_reqs)
 
 
+@pytest.mark.parametrize(
+    ("min_decodes", "free_tokens", "deferred"),
+    [(1, 0, True), (2, 0, False), (1, 8, False), (1, 7, True)],
+)
+def test_throttle_prefills_min_decodes_and_free_tokens(
+    min_decodes: int, free_tokens: int, deferred: bool
+):
+    """A throttled step defers prefill only with at least
+    `prefill_schedule_min_decodes` decodes running, and never a prefill with at
+    most `prefill_schedule_free_tokens` tokens left."""
+    scheduler = create_scheduler(max_num_seqs=16, max_num_batched_tokens=8192)
+    scheduler.scheduler_config.prefill_schedule_min_decodes = min_decodes
+    scheduler.scheduler_config.prefill_schedule_free_tokens = free_tokens
+    (running_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["run0"])
+    scheduler.add_request(running_req)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["run0"],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    output = scheduler.schedule(throttle_prefills=True)
+    assert "run0" in output.num_scheduled_tokens
+    assert ("new0" not in output.num_scheduled_tokens) == deferred
+
+
 def _setup_cache_aware(num_tokens: int = 48, **kwargs):
     """A scheduler where `warm`'s prompt is already cached and `cold`'s is not.
 
