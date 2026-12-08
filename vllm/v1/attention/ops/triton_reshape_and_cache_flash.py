@@ -29,7 +29,10 @@ def _is_supported_kv_cache_dtype(kv_cache_dtype: str) -> bool:
     return True
 
 
-@triton.jit
+# The DFlash/DSpark drafter stores prefill context from mid-buffer slot-mapping
+# slices; alignment gains nothing on one scalar load per token and would add a
+# variant that compiles mid-serving.
+@triton.jit(do_not_specialize_on_alignment=["slot_mapping_ptr"])
 def reshape_and_cache_kernel_flash(
     key_ptr,  # [num_tokens, num_heads, head_size]
     value_ptr,  # [num_tokens, num_heads, head_size]
