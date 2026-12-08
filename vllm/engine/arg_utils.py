@@ -710,6 +710,8 @@ class EngineArgs:
     enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
     prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
     prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
+    prefill_schedule_min_decodes: int = SchedulerConfig.prefill_schedule_min_decodes
+    prefill_schedule_free_tokens: int = SchedulerConfig.prefill_schedule_free_tokens
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -1847,6 +1849,14 @@ class EngineArgs:
             **scheduler_kwargs["prefill_hold_max_wait"],
         )
         scheduler_group.add_argument(
+            "--prefill-schedule-min-decodes",
+            **scheduler_kwargs["prefill_schedule_min_decodes"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-schedule-free-tokens",
+            **scheduler_kwargs["prefill_schedule_free_tokens"],
+        )
+        scheduler_group.add_argument(
             "--cache-aware-admission-window",
             **scheduler_kwargs["cache_aware_admission_window"],
         )
@@ -2748,6 +2758,8 @@ class EngineArgs:
             enable_prefill_hold=self.enable_prefill_hold,
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
             prefill_hold_max_wait=self.prefill_hold_max_wait,
+            prefill_schedule_min_decodes=self.prefill_schedule_min_decodes,
+            prefill_schedule_free_tokens=self.prefill_schedule_free_tokens,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
