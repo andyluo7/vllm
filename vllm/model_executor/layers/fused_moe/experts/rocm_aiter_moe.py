@@ -510,7 +510,8 @@ def rocm_aiter_fused_experts(
     )
 
 
-@triton.jit
+# num_routes = num_tokens * top_k: odd token counts would add a variant mid-serving.
+@triton.jit(do_not_specialize=["num_routes"])
 def _route_major_permute_map_kernel(
     topk_ids_ptr,
     expert_mask_ptr,
@@ -550,7 +551,7 @@ def route_major_permute_map(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_routes"])
 def _local_expert_ids_kernel(
     topk_ids_ptr,
     expert_map_ptr,

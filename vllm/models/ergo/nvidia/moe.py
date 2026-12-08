@@ -318,6 +318,8 @@ class ErgoMoE(nn.Module):
             # Whole expert rows: kernels may fuse the per-expert norm.
             self._expert_offset = self._contiguous_expert_offset()
             experts.post_gemm2_rmsnorm = self._finalize_norm
+        if current_platform.is_rocm() and not self.tp_experts:
+            self._warm_up_finalize()
         if self.use_fused_ep:
             self._init_fused_ep(experts)
 
@@ -414,6 +416,25 @@ class ErgoMoE(nn.Module):
         if slots[first : first + n] != list(range(n)) or len(local) != n:
             return None
         return first
+
+    def _warm_up_finalize(self) -> None:
+        """Compile the finalize for GEMM2 rows under 2 GiB, a variant ROCm's
+        buffer ops specialize on: at max_num_batched_tokens >= 16K the profile
+        run only reaches the larger one, and mid-size prefill chunks would
+        compile it while serving. Every route is remote, so nothing is read."""
+        device = self.router_bias.device
+        hidden_size = self.shared_expert_output_norm.scale.shape[-1]
+        rows = torch.zeros(self.top_k, hidden_size, dtype=torch.bfloat16, device=device)
+        ids = torch.zeros(1, self.top_k, dtype=torch.int32, device=device)
+        self._finalize_routes(
+            UnfinalizedMoEOutput(
+                gemm2_permuted=rows,
+                expert_weights=torch.zeros(1, self.top_k, device=device),
+                expanded_idx_to_permuted_idx=ids - 1,
+                topk_ids=ids,
+            ),
+            torch.empty(1, hidden_size, dtype=torch.bfloat16, device=device),
+        )
 
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
