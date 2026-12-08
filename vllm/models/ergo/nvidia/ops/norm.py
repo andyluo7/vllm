@@ -89,14 +89,55 @@ def _residual_norm_impl(
     )
 
 
-def _residual_norm_fake(*args, **kwargs) -> None:
-    return None
+def _residual_norm_op(
+    branch: torch.Tensor,
+    shared: torch.Tensor | None,
+    shared_scale: torch.Tensor | None,
+    post_weight: torch.Tensor,
+    branch_coef: torch.Tensor,
+    residual_coef: torch.Tensor,
+    residual: torch.Tensor,
+    next_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    residual_out = torch.empty_like(residual)
+    next_input = torch.empty_like(branch)
+    _residual_norm_impl(
+        branch,
+        shared,
+        shared_scale,
+        post_weight,
+        branch_coef,
+        residual_coef,
+        residual,
+        next_weight,
+        eps,
+        residual_out,
+        next_input,
+    )
+    return residual_out, next_input
 
 
+def _residual_norm_fake(
+    branch: torch.Tensor,
+    shared: torch.Tensor | None,
+    shared_scale: torch.Tensor | None,
+    post_weight: torch.Tensor,
+    branch_coef: torch.Tensor,
+    residual_coef: torch.Tensor,
+    residual: torch.Tensor,
+    next_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(residual), torch.empty_like(branch)
+
+
+# Functional (fresh outputs, nothing mutated): with mutated output arguments,
+# a consumer that declares its input mutated (the MoE runner's `moe_forward`)
+# made Inductor copy the boundary's output before every MoE layer.
 direct_register_custom_op(
     op_name="ergo_residual_norm",
-    op_func=_residual_norm_impl,
-    mutates_args=["residual_out", "next_input"],
+    op_func=_residual_norm_op,
     fake_impl=_residual_norm_fake,
 )
 
@@ -126,9 +167,7 @@ def residual_norm(
     """
     assert branch.is_contiguous() and residual.is_contiguous()
     assert shared is None or shared.is_contiguous()
-    residual_out = torch.empty_like(residual)
-    next_input = torch.empty_like(branch)
-    torch.ops.vllm.ergo_residual_norm(
+    return torch.ops.vllm.ergo_residual_norm(
         branch,
         shared,
         shared_scale,
@@ -138,7 +177,4 @@ def residual_norm(
         residual,
         next_weight,
         eps,
-        residual_out,
-        next_input,
     )
-    return residual_out, next_input

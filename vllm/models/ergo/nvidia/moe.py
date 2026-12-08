@@ -16,6 +16,7 @@ from vllm.distributed.communication_op import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
@@ -51,6 +52,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import aux_stream, direct_register_custom_op
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
@@ -245,7 +247,6 @@ class ErgoMoE(nn.Module):
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
-        self.shared_act_fn = ReLUSquaredActivation()
         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
 
         self.prefix = prefix
@@ -253,6 +254,19 @@ class ErgoMoE(nn.Module):
         if self.use_fused_ep:
             self._check_fused_ep(config, parallel_config)
             vllm_config.compilation_config.static_forward_context[prefix] = self
+        # The shared expert on a second stream: only without collectives in it
+        # (the boundary reduces), so two streams never issue communication.
+        self.use_shared_stream = (
+            envs.VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM
+            and current_platform.is_rocm()
+            and not reduce_results
+            and not self.tp_experts
+            and not self.use_fused_ep
+            and not self.is_sequence_parallel
+        )
+        if self.use_shared_stream:
+            vllm_config.compilation_config.static_forward_context[prefix] = self
+            self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
 
     def _check_fused_ep(self, config: ErgoConfig, parallel_config) -> None:
         moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
@@ -467,12 +481,42 @@ class ErgoMoE(nn.Module):
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """The TP-sharded shared expert before its norm, on the rows of `x`."""
         up, _ = self.shared_up_proj(x)
-        shared, _ = self.shared_down_proj(self.shared_act_fn(up))
+        # in place on the bf16 GEMM output: square_ rounds the fp32 square once,
+        # as ReLUSquaredActivation, in two launches where it takes four
+        shared, _ = self.shared_down_proj(up.relu_().square_())
         return shared
+
+    def _routed_experts(self, x: torch.Tensor) -> torch.Tensor:
+        """The routed output of `x` (no sequence parallelism)."""
+        router_logits, _ = self.gate(x)
+        return self.experts(hidden_states=x, router_logits=router_logits)
+
+    def shared_stream_forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward` with the shared expert on the auxiliary stream beside the
+        routed experts (inside the `ergo_moe_shared_stream` custom op). The fork
+        and join events order every later use on the main stream after the
+        shared expert, including under CUDA graph capture."""
+        stream = aux_stream()
+        if stream is None or x.shape[0] > _SHARED_STREAM_MAX_TOKENS:
+            return self._routed_experts(x), self._shared_expert(x)
+        forked, joined = self._shared_events
+        main = torch.cuda.current_stream()
+        forked.record(main)
+        with torch.cuda.stream(stream):
+            forked.wait(stream)
+            shared = self._shared_expert(x)
+            joined.record(stream)
+        routed = self._routed_experts(x)
+        joined.wait(main)
+        return routed, shared
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies."""
+        if self.use_shared_stream:
+            return torch.ops.vllm.ergo_moe_shared_stream(x, self.prefix)
         shared = self._shared_expert(x)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
@@ -492,3 +536,31 @@ class ErgoMoE(nn.Module):
         if self.tp_experts:
             shared, self._tp_shared = self._tp_shared, None
         return routed, shared
+
+
+# Decode-size batches, where the shared expert's GEMMs leave the GPU underused;
+# larger batches run the two one after the other.
+_SHARED_STREAM_MAX_TOKENS = 256
+
+
+def _ergo_moe_shared_stream(
+    x: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    layer: ErgoMoE = get_forward_context().no_compile_layers[layer_name]
+    return layer.shared_stream_forward(x)
+
+
+def _ergo_moe_shared_stream_fake(
+    x: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(x), torch.empty_like(x)
+
+
+# Opaque to torch.compile: the two streams stay inside, and the routed experts'
+# `moe_forward` no longer declares the boundary's output mutated, which made
+# Inductor copy it before every MoE layer.
+direct_register_custom_op(
+    op_name="ergo_moe_shared_stream",
+    op_func=_ergo_moe_shared_stream,
+    fake_impl=_ergo_moe_shared_stream_fake,
+)
