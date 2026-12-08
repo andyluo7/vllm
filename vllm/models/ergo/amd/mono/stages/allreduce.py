@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The launch's TP all-reduces of bf16 [S, H] partials over the peer regions
-`[src rank][token][hidden]` (tagged pairs). One-shot at a few rows: every rank
+`[src rank][token][hidden / 2]` of sentinel words (`common.sync`: a bf16 pair a
+word, no tag, re-armed by its one reader). One-shot at a few rows: every rank
 pushes its partial to every rank, which sums them in rank order. Two-shot
 above (`two_shot`): a rank pushes each column only to the column's owner
 (rank col / (H / TP)), which sums the ranks' partials in rank order and pushes
@@ -13,9 +14,8 @@ import flydsl.expr as fx
 from flydsl.expr import range_constexpr
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import sum_partials
-from vllm.models.ergo.amd.mono.common.sync import Addr
-from vllm.models.ergo.amd.mono.ops import bf2_f32, traced
+from vllm.models.ergo.amd.mono.common.sync import Addr, poll_sent, put_sent, sent_word
+from vllm.models.ergo.amd.mono.ops import bf16_pair, bf2_f32, traced
 
 H, TP = L.HIDDEN, L.TP
 OWN_COLS = H // TP
@@ -33,37 +33,52 @@ def _peer_at(peers, p):
     return Addr(peers[0].region, peers[0].space, v)
 
 
+def _word(src, s, t, col):
+    """The sentinel word of (source rank, token t, columns col, col + 1)."""
+    return ((src * s + t) * H + col) // 2
+
+
+def _sum_words(own, s, t, col, live):
+    """The TP ranks' words of (t, col) in `own`, summed in fp32 in rank order."""
+    ws = poll_sent(own, [_word(src, s, t, col) for src in range(TP)], [live] * TP)
+    acc0, acc1 = bf2_f32(ws[0])
+    for src in range_constexpr(1, TP):
+        lo, hi = bf2_f32(ws[src])
+        acc0 = acc0 + lo
+        acc1 = acc1 + hi
+    return acc0, acc1
+
+
 @traced
 def push(c, region, t, col, vs):
     """This rank's bf16 partial pair `vs` of (token t, columns col, col + 1)."""
-    at = (c["rank"] * c["S"] + t) * H + col
+    at = _word(c["rank"], c["S"], t, col)
+    w = sent_word(bf16_pair(vs[0], vs[1]))
     if fx.const_expr(two_shot(c["S"])):
-        c["put_bf"](_peer_at(c["peer"][region], col // OWN_COLS), at, vs)
+        put_sent(_peer_at(c["peer"][region], col // OWN_COLS), at, w)
     else:
         for p in range_constexpr(TP):
-            c["put_bf"](c["peer"][region][p], at, vs)
+            put_sent(c["peer"][region][p], at, w)
 
 
 @traced
-def reduce(c, region, t, col):
+def reduce(c, region, t, col, live):
     """The fp32 sum (rank order) of every rank's pair of (token t, columns
-    col, col + 1)."""
+    col, col + 1). A sentinel word has one reader: a caller whose `t` repeats
+    another thread's (a padding pass) passes `live` False and gets garbage."""
     s = c["S"]
     own = c["peer"][region + "_own"]
-
-    def pair_of(src):
-        return ((src * s + t) * H + col) // 2
-
     if fx.const_expr(not two_shot(s)):
-        return sum_partials(c["poll"], own, pair_of, TP)
+        return _sum_words(own, s, t, col, live)
     owner = col // OWN_COLS
     lo, hi = fx.Float32(0.0), fx.Float32(0.0)
     if owner == c["rank"]:
-        lo, hi = sum_partials(c["poll"], own, pair_of, TP)
-        at = (owner * s + t) * H + col
-        for p in range_constexpr(TP):
-            if p != c["rank"]:
-                c["put_bf"](c["peer"][region][p], at, [lo, hi])
+        lo, hi = _sum_words(own, s, t, col, live)
+        w = sent_word(bf16_pair(lo, hi))
+        if live:
+            for p in range_constexpr(TP):
+                if p != c["rank"]:
+                    put_sent(c["peer"][region][p], _word(owner, s, t, col), w)
     else:
-        lo, hi = bf2_f32(c["poll"]([(own, pair_of(owner), 1)])[0][0])
+        lo, hi = bf2_f32(poll_sent(own, [_word(owner, s, t, col)], [live])[0])
     return lo, hi

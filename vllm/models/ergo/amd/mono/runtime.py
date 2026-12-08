@@ -120,7 +120,8 @@ class ErgoMono:
     def __init__(self, model, vllm_config) -> None:
         from .common import guard
         from .common.peer import PeerBuffer
-        from .layer import BLOCKS, LayerBuild, build_layer, peer_buffer_bytes
+        from .layer import BLOCKS, LayerBuild, arm_peer_regions, build_layer
+        from .layer import peer_buffer_bytes
         from .layer import scratch_bytes, scratch_layout
         from . import layout as L
         from vllm.models.ergo.nvidia.moe import ErgoMoE
@@ -136,6 +137,9 @@ class ErgoMono:
         self.model = model
         self.dtype = model.dtype
         self.peer = PeerBuffer(peer_buffer_bytes(), tp.cpu_group, self.rank, L.TP, device)
+        arm_peer_regions(self.peer)
+        torch.accelerator.synchronize()
+        torch.distributed.barrier(group=tp.cpu_group)
         self.epoch = torch.zeros(guard.GUARD_WORDS + BLOCKS, dtype=torch.int32, device=device)
         ticks = guard.deadline_ticks(DEADLINE_S)
         lo = ticks & 0xFFFFFFFF

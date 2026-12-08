@@ -204,6 +204,10 @@ def main():
 
     group = dist.new_group(backend="gloo")
     peer = PeerBuffer(K.peer_buffer_bytes(), group, rank, TP, DEV)
+    if not os.environ.get("NOARM"):
+        K.arm_peer_regions(peer)
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
     epoch = torch.zeros(guard.GUARD_WORDS + K.BLOCKS, dtype=torch.int32, device=DEV)
     ticks = guard.deadline_ticks(float(os.environ.get("DEADLINE_S", "20")))
     lo = ticks & 0xFFFFFFFF
@@ -273,12 +277,13 @@ def main():
                 hs = view("hs", BF, (s, SI))
                 msgs += [f"rlog {cos(rlog, ref['rlog']):.6f}", f"hs {cos(hs, ref['hs']):.6f}"]
                 ok &= cos(rlog, ref["rlog"]) > 0.9999 and cos(hs, ref["hs"]) > 0.999
-            if args.upto in ("experts", "all"):
+            if args.upto == "experts":
+                # sentinel words [src][token][H / 2], still unread (no FFN boundary)
                 ep = int(epoch[0])
                 off = K.peer_layout()["ar3"][0] + (ep % 2) * K._half_bytes()
                 n = TP * s * H // 2
-                ar3 = peer.bytes[off : off + 8 * n].view(torch.int32).view(TP, s, H // 2, 2)
-                mine = ar3[rank, :, :, 0].contiguous().view(BF).view(s, H)
+                ar3 = peer.bytes[off : off + 4 * n].view(torch.int32).view(TP, s, H // 2)
+                mine = ar3[rank].contiguous().view(BF).view(s, H)
                 if s > 4:  # two-shot: slot [rank] holds my partial of my columns only
                     cols = slice(rank * (H // TP), (rank + 1) * (H // TP))
                     mine, ref["routed_part"] = mine[:, cols], ref["routed_part"][:, cols]

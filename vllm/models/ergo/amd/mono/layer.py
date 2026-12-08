@@ -184,6 +184,14 @@ def peer_buffer_bytes() -> int:
     return guard.FLAG_BYTES + 2 * _half_bytes()
 
 
+def arm_peer_regions(peer) -> None:
+    """The guard flags := 0 and every all-reduce word := the sentinel (all
+    ones), once, before any rank launches (the caller's barrier): readers
+    re-arm what they consume."""
+    peer.bytes[: guard.FLAG_BYTES].zero_()
+    peer.bytes[guard.FLAG_BYTES :].fill_(255)
+
+
 def _peers(peers, own, epoch):
     """This step's parity half of the peer regions: every rank's and this
     rank's own (`<region>_own`)."""
