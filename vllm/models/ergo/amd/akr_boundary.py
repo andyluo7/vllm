@@ -1,63 +1,65 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""TP4 / TP8 all-reduce fused into the Ergo sublayer boundary on ROCm
-(amd-kernels, FlyDSL): the row-parallel partials of the branch (and of the
-shared expert) are reduced over the TP ranks and normalized in one launch, in
-place of an all-reduce per partial and the Triton `ergo_residual_norm`."""
-
-import functools
+"""Route `allreduce_boundary`: the TP all-reduce of an MoE layer's routed and
+shared partials inside the post-FFN boundary norm, in one amd_kernels launch
+(`norm.ergo_boundary_comm`) in place of an all-reduce per partial and the
+Triton `ergo_residual_norm`. The post-attention boundary, a single partial,
+keeps the all-reduce of `wo`, which the fused kernel does not beat."""
 
 import torch
 
+from vllm.config import ParallelConfig
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
+from vllm.model_executor.amd_kernels_routes import covered
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from .norm import _residual_norm_impl
-
-
-@functools.cache
-def amd_kernels_boundary():
-    """The amd-kernels package, None when it is not installed."""
-    try:
-        import amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8 as pkg
-    except ImportError:
-        return None
-    return pkg
-
+from ..nvidia.ops.norm import _residual_norm_impl
+from .akr_routes import MAX_ROWS, ROUTES
 
 _COMMS: dict[int, object] = {}
-# With the shared expert, the fused call beats the two custom all-reduces and
-# the Triton boundary up to 144 rows on 8 x MI350X (1.06-1.48x), not at 288.
-# On 4 ranks it wins only from about 18 rows (0.79x at 1 row, 1.07-1.15x at
-# 36-72): the custom all-reduce is cheaper there.
-_FUSED_MAX_ROWS = 144
-_FUSED_MIN_ROWS = {4: 18, 8: 1}
 
 
-def _comm(device: torch.device):
-    """The process' communicator (a collective on first use: every TP rank makes
-    its first boundary call in the same order, before graph capture)."""
-    comm = _COMMS.get(device.index)
-    if comm is None:
-        tp = get_tp_group()
-        comm = amd_kernels_boundary().ErgoBoundaryComm(
-            tp.rank_in_group, tp.cpu_group, device
-        )
-        _COMMS[device.index] = comm
-    return comm
+def fuses(parallel_config: ParallelConfig, hidden: int) -> bool:
+    """Whether the MoE layers return their partials for the boundary to
+    reduce (decided at construction, the same on every rank)."""
+    if (
+        not ROUTES.on("allreduce_boundary")
+        or parallel_config.tensor_parallel_size == 1
+        # whole expert rows per rank, and a TP all-reduce after the experts
+        or not parallel_config.enable_expert_parallel
+        or parallel_config.use_sequence_parallel_moe
+    ):
+        return False
+    from amd_kernels.norm import ergo_boundary_comm_blocker
+
+    tp = get_tp_group()
+    reason = ergo_boundary_comm_blocker(
+        tp.rank_in_group, tp.cpu_group, None, hidden=hidden
+    )
+    return covered("ergo_boundary_comm", reason)
 
 
-def warm_up(device: torch.device, shared_scale: torch.Tensor, eps: float) -> None:
+def warm_up(device: torch.device, hidden: int) -> None:
     """Create the communicator and compile the kernel (a collective: every TP
     rank calls it once, in the same order, before graph capture)."""
     if device.index in _COMMS:
         return
-    h = shared_scale.numel()
-    x = torch.zeros(1, h, dtype=torch.bfloat16, device=device)
-    w = torch.ones(h, dtype=torch.float32, device=device)
-    res = torch.zeros(1, h, dtype=torch.float32, device=device)
-    _comm(device).allreduce_residual_norm(x, res, w, w, w, w, eps, x.clone(), w)
+    from amd_kernels.norm import prepare_ergo_boundary_comm
+
+    tp = get_tp_group()
+    comm = prepare_ergo_boundary_comm(
+        tp.rank_in_group, tp.cpu_group, device, hidden=hidden
+    )
+    if isinstance(comm, str):
+        ROUTES.fail("allreduce_boundary", comm)
+        _COMMS[device.index] = None
+        return
+    x = torch.zeros(1, hidden, dtype=torch.bfloat16, device=device)
+    w = torch.ones(hidden, dtype=torch.float32, device=device)
+    res = torch.zeros(1, hidden, dtype=torch.float32, device=device)
+    comm.allreduce_residual_norm(x, res, w, w, w, w, 1e-6, x.clone(), w)
     torch.accelerator.synchronize()
+    _COMMS[device.index] = comm
 
 
 def _ergo_allreduce_residual_norm_impl(
@@ -76,22 +78,17 @@ def _ergo_allreduce_residual_norm_impl(
     rows = residual.shape[0]
     if rows == 0:
         return
-    if _FUSED_MIN_ROWS[get_tp_group().world_size] <= rows <= _FUSED_MAX_ROWS:
-        _comm(branch.device).allreduce_residual_norm(
-            branch,
-            residual,
-            post_weight,
-            branch_coef,
-            residual_coef,
-            next_weight,
-            eps,
-            shared,
-            shared_scale,
-            residual_out,
-            next_input,
-        )
-        return
-    # Larger batches: the separate all-reduces and boundary kernel.
+    comm = _COMMS.get(branch.device.index)
+    if comm is not None and rows <= MAX_ROWS:
+        from amd_kernels.norm import allreduce_residual_norm_blocker
+
+        args = (branch, residual, post_weight, branch_coef, residual_coef)
+        args += (next_weight, eps, shared, shared_scale, residual_out, next_input)
+        if covered(
+            "allreduce_residual_norm", allreduce_residual_norm_blocker(comm, *args)
+        ):
+            comm.allreduce_residual_norm(*args)
+            return
     branch = tensor_model_parallel_all_reduce(branch)
     if shared is not None:
         shared = tensor_model_parallel_all_reduce(shared)

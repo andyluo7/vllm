@@ -74,6 +74,20 @@ route and amd-kernels entry.
 rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
 shared expert after the routed experts on one stream.
 
+## Ergo routes
+
+Ergo (`vllm/models/ergo/amd/akr_routes.py`) declares three routes; the same
+switches apply (`disabled_routes`, `enabled`).
+
+| Route | Replaces | Serves |
+| --- | --- | --- |
+| `relu2_norm_experts` | AITER's ReLU² MXFP4 stages and the per-expert-norm finalize of one rank's routes | EP (whole expert rows), MXFP8-trained MXFP4 experts, up to 32,767 rows a call |
+| `fused_ep` | the experts and the DP all-gather / reduce-scatter around them, one launch per rank | DP = EP of 2, 4 or 8 ranks (TP 1), up to 1024 rows per rank on every DP rank |
+| `allreduce_boundary` | the TP all-reduce of the routed and shared partials and the post-FFN boundary norm | TP 4 or 8 with EP, at the row counts the entry measured faster (1-144 rows at TP8, 18-144 at TP4) |
+
+Where `allreduce_boundary` serves, the shared expert also runs on a second
+stream beside the routed experts at decode sizes.
+
 ## Configuration keys
 
 | Key | Default | Meaning |

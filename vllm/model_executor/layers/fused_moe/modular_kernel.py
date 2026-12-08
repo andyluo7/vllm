@@ -573,12 +573,11 @@ class FusedMoEExperts(ABC):
     # Called with the unweighted GEMM2 rows and the output to weight and reduce
     # into, replacing the experts' own top-k reduction.
     post_gemm2_hook: Callable[[UnfinalizedMoEOutput, torch.Tensor], None] | None = None
-    # Set beside a post_gemm2_hook that RMS-normalizes each route's row with
-    # its expert's scale before the weighted top-k sum: returns the
-    # `[local experts, hidden]` fp32 scales, the -1/local-slot expert map (or
-    # None) and eps, so that experts able to fuse that finalize may skip the hook.
-    post_gemm2_rmsnorm: (
-        Callable[[], tuple[torch.Tensor, torch.Tensor | None, float, int | None]] | None
+    # Set beside a post_gemm2_hook: runs the experts and the hook's finalize in
+    # one call where it serves `(hidden_states, topk_weights, topk_ids, output)`
+    # and returns True; False (nothing launched) leaves the experts to run.
+    post_gemm2_fused: (
+        Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], bool] | None
     ) = None
 
     def __init__(
