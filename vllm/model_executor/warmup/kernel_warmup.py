@@ -354,6 +354,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         )
 
         rocm_segmented_attn_autotune_warmup(worker)
+        if enable_jit_warmup:
+            from vllm.model_executor.warmup.rocm_aiter_unified_attn_warmup import (
+                rocm_aiter_unified_attn_warmup,
+            )
+
+            rocm_aiter_unified_attn_warmup(worker)
         _rocm_aiter_gemm_warmup(worker)
         if worker.vllm_config.model_config.hf_text_config.model_type == (
             "muse_spark_text"
