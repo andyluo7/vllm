@@ -48,6 +48,7 @@ from vllm.models.ergo.amd.mono.common.sync import (
 from vllm.models.ergo.amd.mono.ops import ld_i32, ld_ptr64, uniform
 from vllm.models.ergo.amd.mono.stages import boundary as B
 from vllm.models.ergo.amd.mono.stages import experts as E
+from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages import gemv
 from vllm.models.ergo.amd.mono.stages import route as R
 from vllm.models.ergo.amd.mono.stages import shared as SH
@@ -102,11 +103,21 @@ ABI = (
     "next_w",
     "out",
     "res_out",
+    "w_qkv",
+    "q_norm_w",
+    "k_norm_w",
+    "cos_sin",
+    "positions",
+    "q_out",
+    "k_out",
+    "v_out",
     "scratch",
     "peers",
     "rank",
     "epoch",
     "layer",
+    "front",
+    "rope",
 )
 
 
@@ -135,6 +146,9 @@ def scratch_layout(s: int) -> dict:
             "ugf": L.LOCAL * E.UG_GROUPS,
             "ssqe": picks * BLOCKS,
             "rstd": picks,
+            "fpart": F.GROUPS * s * L.ROWS,
+            "fqkv": s * F.QKV_ROWS,
+            "outf": NRED,
         }.items()
     )
     for name, nbytes in (
@@ -153,7 +167,7 @@ def scratch_layout(s: int) -> dict:
 
 MAILBOXES = (
     "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
-    "ugf", "ssqe", "rstd",
+    "ugf", "ssqe", "rstd", "fpart", "fqkv", "outf",
 )  # fmt: skip
 BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
 
@@ -278,11 +292,21 @@ def build_layer(key: LayerBuild):
         next_w: Int64,
         out: Int64,
         res_out: Int64,
+        w_qkv: Int64,
+        q_norm_w: Int64,
+        k_norm_w: Int64,
+        cos_sin: Int64,
+        positions: Int64,
+        q_out: Int64,
+        k_out: Int64,
+        v_out: Int64,
         scratch: Int64,
         peers: Int64,
         rank: Int32,
         epoch: Int64,
         layer: Int32,
+        front: Int32,
+        rope: Int32,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -359,6 +383,15 @@ def build_layer(key: LayerBuild):
                     "next_w": next_w,
                     "out": out,
                     "res_out": res_out,
+                    "w_qkv": w_qkv,
+                    "q_norm_w": q_norm_w,
+                    "k_norm_w": k_norm_w,
+                    "cos_sin": cos_sin,
+                    "positions": positions,
+                    "q_out": q_out,
+                    "k_out": k_out,
+                    "v_out": v_out,
+                    "rope": rope,
                 },
             }
             for region in MAILBOXES:
@@ -427,6 +460,18 @@ def build_layer(key: LayerBuild):
                 if bid < NRED:
                     B.stage_ffn_boundary(c, bid)
                     stamp(c, 16)
+                # ---- the next layer's attention front (`front` != 0)
+                if front != 0:
+                    if bid < NRED:
+                        c["publish"](c["outf"], bid, 1, tid == 0)
+                    if (bid >= F.F0) & (bid < F.N0):
+                        fops = F.loads(c, bid - F.F0)
+                        F.wait_out(c)
+                        F.stage_gemv(c, bid - F.F0, fops)
+                        stamp(c, 20)
+                    if (bid >= F.N0) & (bid < F.N0 + F.HEADS):
+                        F.stage_head(c, bid - F.N0)
+                        stamp(c, 21)
 
     @flyc.jit
     def launch(
@@ -453,11 +498,21 @@ def build_layer(key: LayerBuild):
         next_w: Int64,
         out: Int64,
         res_out: Int64,
+        w_qkv: Int64,
+        q_norm_w: Int64,
+        k_norm_w: Int64,
+        cos_sin: Int64,
+        positions: Int64,
+        q_out: Int64,
+        k_out: Int64,
+        v_out: Int64,
         scratch: Int64,
         peers: Int64,
         rank: Int32,
         epoch: Int64,
         layer: Int32,
+        front: Int32,
+        rope: Int32,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -485,20 +540,35 @@ def build_layer(key: LayerBuild):
             next_w,
             out,
             res_out,
+            w_qkv,
+            q_norm_w,
+            k_norm_w,
+            cos_sin,
+            positions,
+            q_out,
+            k_out,
+            v_out,
             scratch,
             peers,
             rank,
             epoch,
             layer,
+            front,
+            rope,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     _BUILT[key] = launch
     return launch
 
 
-def run_layer(key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer):
+def run_layer(
+    key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer,
+    front=False, rope=False,
+):  # fmt: skip
     """One launch: `tensors` maps every tensor name of `ABI` to its tensor
-    (vLLM's weights in place)."""
+    (vLLM's weights in place). `front`: also the next layer's q, k, v (its
+    `w_qkv` ... `v_out`; without it they are any tensors), `rope` on a
+    sliding-window next layer."""
     vals = {n: t.data_ptr() for n, t in tensors.items()}
     vals |= {
         "scratch": scratch.data_ptr(),
@@ -506,6 +576,8 @@ def run_layer(key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, la
         "rank": rank,
         "epoch": epoch.data_ptr(),
         "layer": layer,
+        "front": int(front),
+        "rope": int(rope),
     }
     missing = set(ABI) - set(vals)
     L.need(not missing, f"missing launch arguments {sorted(missing)}")

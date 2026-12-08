@@ -352,6 +352,10 @@ def stage_ffn_boundary(c, j):
                 rsrc(a["res_out"]),
                 t * H + col,
             )
+            # device scope: the attention front's tasks read it (`stages.front`)
             bo.buffer_store(
-                _pair(z0 * r5 * nw0, z1 * r5 * nw1), rsrc(a["out"]), (t * H + col) // 2
+                _pair(z0 * r5 * nw0, z1 * r5 * nw1),
+                rsrc(a["out"]),
+                (t * H + col) // 2,
+                cache_modifier=CM_DEV,
             )

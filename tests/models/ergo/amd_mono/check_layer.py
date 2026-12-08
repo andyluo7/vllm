@@ -106,6 +106,11 @@ def make_weights(hot=0):
         "ffn_bc": torch.sigmoid(rnd(9, (H,))),
         "ffn_rc": torch.sigmoid(rnd(10, (H,))),
         "next_w": 1 + rnd(11, (H,), 0.1),
+        # the next layer's attention front
+        "w_qkv": rnd(900 + rank, (QKV, H), 0.02, BF),
+        "q_norm_w": 1 + rnd(12, (L.HEAD_DIM,), 0.1),
+        "k_norm_w": 1 + rnd(13, (L.HEAD_DIM,), 0.1),
+        "cos_sin": _cos_sin(),
     }
     w1 = rbytes(500 + rank, (LOCAL, I, H // 2))
     w1s = rbytes(600 + rank, (LOCAL, I, H // 32), 119, 122)
@@ -117,6 +122,35 @@ def make_weights(hot=0):
     w["w2"] = shuffle_weight_a16w4(w2, 16, False).contiguous()
     w["w2s"] = shuffle_scale_a16w4(w2s.reshape(-1, I // 32), LOCAL, False).contiguous()
     return w
+
+
+QKV = (L.HEADS + 2 * L.KV_HEADS) // TP * L.HEAD_DIM
+MAX_POS = 4096
+
+
+def _cos_sin():
+    d = L.HEAD_DIM
+    inv = 1.0 / (1e6 ** (torch.arange(0, d, 2, device=DEV, dtype=F32) / d))
+    f = torch.arange(MAX_POS, device=DEV, dtype=F32)[:, None] * inv[None]
+    return torch.cat([f.cos(), f.sin()], -1).contiguous()
+
+
+def front_reference(w, out, positions, rope):
+    """q, k, v of the next layer from the launch's own `out`
+    (`ops/attention.py`'s qk_norm_rope numerics)."""
+    d, qh = L.HEAD_DIM, L.HEADS // TP
+    qkv = (out.float() @ w["w_qkv"].float().t()).to(BF).float()
+    heads = qkv.view(-1, qh + 2, d)
+    qk = heads[:, : qh + 1]
+    wts = torch.stack([w["q_norm_w"]] * qh + [w["k_norm_w"]])
+    n = (qk * torch.rsqrt(qk.square().mean(-1, keepdim=True) + EPS) * wts).to(BF).float()
+    if rope:
+        cs = w["cos_sin"][positions]
+        c, sn = cs[:, None, : d // 2], cs[:, None, d // 2 :]
+        x0, x1 = n[..., 0::2], n[..., 1::2]
+        n = torch.stack([x0 * c - x1 * sn, x1 * c + x0 * sn], -1).flatten(-2)
+    n = n.to(BF)
+    return n[:, :qh].reshape(-1, qh * d), n[:, qh], heads[:, qh + 1].to(BF)
 
 
 def make_inputs(s, seed):
@@ -200,6 +234,8 @@ def main():
     ap.add_argument("--nostop", action="store_true", help="report failed waits")
     ap.add_argument("--timeline", action="store_true", help="stage stamps (rank 0)")
     ap.add_argument("--hot", type=int, default=0, help="experts favored by the router")
+    ap.add_argument("--front", action="store_true", help="the next attention front")
+    ap.add_argument("--rope", action="store_true", help="... of a sliding-window layer")
     args = ap.parse_args()
 
     group = dist.new_group(backend="gloo")
@@ -229,13 +265,18 @@ def main():
             tensors |= x
             tensors["out"] = torch.zeros(s, H, dtype=BF, device=DEV)
             tensors["res_out"] = torch.zeros(s, H, dtype=F32, device=DEV)
+            g = torch.Generator(device=DEV).manual_seed(s * 31 + step)
+            tensors["positions"] = torch.randint(0, MAX_POS, (s,), generator=g, device=DEV)
+            for n_, width in (("q_out", QKV - 2 * L.HEAD_DIM), ("k_out", L.HEAD_DIM),
+                              ("v_out", L.HEAD_DIM)):
+                tensors[n_] = torch.zeros(s, width, dtype=BF, device=DEV)
             epoch[:1].add_(1)
             torch.cuda.synchronize()
             dist.barrier(group)
             t0 = time.time()
             K.run_layer(
                 key, tensors, scratch=scratch, peers=peer.addresses, rank=rank,
-                epoch=epoch, layer=0,
+                epoch=epoch, layer=0, front=args.front, rope=args.rope,
             )  # fmt: skip
             torch.cuda.synchronize()
             if args.nostop:
@@ -295,6 +336,14 @@ def main():
                 c_res = cos(tensors["res_out"], ref["res_out"])
                 msgs += [f"res_out {c_res:.6f}", f"out {c_out:.6f}"]
                 ok &= c_res > 0.9999 and c_out > 0.999
+                if args.front:
+                    fq, fk, fv = front_reference(
+                        w, tensors["out"], tensors["positions"], args.rope
+                    )
+                    cq, ck, cv = (cos(tensors[n_], r_) for n_, r_ in
+                                  (("q_out", fq), ("k_out", fk), ("v_out", fv)))
+                    msgs += [f"q {cq:.6f} k {ck:.6f} v {cv:.6f}"]
+                    ok &= min(cq, ck, cv) > 0.9999
             ok_all &= ok
             log(f"s={s} step={step} " + " ".join(msgs) + (" ok" if ok else " FAIL"))
         if args.bench:
@@ -306,7 +355,8 @@ def main():
                     epoch[:1].add_(1)
                     K.run_layer(
                         key, tensors, scratch=scratch, peers=peer.addresses,
-                        rank=rank, epoch=epoch, layer=i % 64,
+                        rank=rank, epoch=epoch, layer=i % 64, front=args.front,
+                        rope=args.rope,
                     )  # fmt: skip
             for _ in range(2):
                 torch.cuda.synchronize()
@@ -323,7 +373,7 @@ def main():
                 tl = scratch[off : off + n].view(torch.int64).view(K.BLOCKS, -1).cpu()
                 t0 = tl[:, 0].min()
                 meds = []
-                for p in (4, 9, 12, 13, 15, 18, 16):
+                for p in (4, 9, 12, 13, 15, 18, 16, 20, 21):
                     v = tl[:, p]
                     v = v[v > 0]
                     meds.append(f"{p}:{float((v - t0).float().median()) / 100:.1f}")

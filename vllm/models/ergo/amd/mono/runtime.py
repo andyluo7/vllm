@@ -24,6 +24,8 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 logger = init_logger(__name__)
 
 DEADLINE_S = 20.0
+FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
+             "v_out")  # fmt: skip
 
 
 def config_refusals(vllm_config) -> list[str]:
@@ -75,6 +77,17 @@ def _layer_tensors(layer, next_norm) -> dict:
         "ffn_bc": layer.post_ffn_residual.branch_coefficient,
         "ffn_rc": layer.post_ffn_residual.residual_coefficient,
         "next_w": next_norm.weight,
+    }
+
+
+def _front_tensors(attention, cos_sin) -> dict:
+    """The launch's weights of the next layer's attention front."""
+    rope = attention.rotary_emb
+    return {
+        "w_qkv": attention.wqkv.weight,
+        "q_norm_w": attention.q_norm.weight,
+        "k_norm_w": attention.k_norm.weight,
+        "cos_sin": cos_sin if rope is None else rope.cos_sin_cache,
     }
 
 
@@ -168,6 +181,23 @@ class ErgoMono:
             for i, layer in enumerate(model.layers)
             if isinstance(layer.feed_forward, ErgoMoE)
         }
+        # the next layer's q, k, v from the launch when that layer is a launch
+        # too (`VLLM_ERGO_MONO_FRONT=0`: its stock front)
+        import os
+
+        cos_sin = next(
+            ly.attention.rotary_emb.cos_sin_cache
+            for ly in model.layers
+            if ly.attention.rotary_emb is not None
+        )
+        self.front = {
+            i: (
+                _front_tensors(model.layers[i + 1].attention, cos_sin),
+                model.layers[i + 1].attention.rotary_emb is not None,
+            )
+            for i in self.tensors
+            if i + 1 in self.tensors and os.environ.get("VLLM_ERGO_MONO_FRONT", "1") == "1"
+        }
         for key in self.keys.values():
             build_layer(key)
         logger.info_once(
@@ -202,6 +232,7 @@ class ErgoMono:
         hidden = model.layers[0].attention_norm(residual).to(self.dtype)
         aux = []
         n = len(model.layers)
+        qkv = None  # this layer's q, k, v from the previous launch
         for i, layer in enumerate(model.layers):
             if i in model.aux_hidden_state_layers:
                 aux.append(residual.to(self.dtype))
@@ -209,15 +240,30 @@ class ErgoMono:
                 nxt = model.layers[i + 1].attention_norm if i + 1 < n else model.norm
                 residual, hidden = layer(positions, residual, hidden, nxt)
                 continue
-            core = layer.attention.core(positions, hidden)
+            if qkv is None:
+                core = layer.attention.core(positions, hidden)
+            else:
+                core = layer.attention.attn(*qkv)
             out = torch.empty(s, residual.shape[1], dtype=self.dtype, device=residual.device)
             res_out = torch.empty_like(residual)
+            front, rope = self.front.get(i, (None, False))
+            if front is not None:
+                d = layer.attention.head_dim
+                qkv = tuple(
+                    torch.empty(s, w, dtype=self.dtype, device=residual.device)
+                    for w in (layer.attention.q_size, d, d)
+                )
+                ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
+                      "v_out": qkv[2]}  # fmt: skip
+            else:
+                qkv = None
+                ft = {n_: out for n_ in FRONT_ABI}  # unread
             run_layer(
                 self.keys[s],
-                {**self.tensors[i], "core": core, "residual": residual, "out": out,
-                 "res_out": res_out},
+                {**self.tensors[i], **ft, "core": core, "residual": residual,
+                 "out": out, "res_out": res_out},
                 scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
-                epoch=self.epoch, layer=i,
+                epoch=self.epoch, layer=i, front=front is not None, rope=rope,
             )  # fmt: skip
             residual, hidden = res_out, out
         return (hidden, aux) if aux else hidden
