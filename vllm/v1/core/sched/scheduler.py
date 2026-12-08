@@ -804,7 +804,9 @@ class Scheduler(SchedulerInterface):
             hold.hold
             if hold is not None
             else throttle_prefills and not self.prefill_capacity_bound
-        ) and any(not r.is_prefill_chunk for r in self.running)
+        ) and sum(
+            not r.is_prefill_chunk for r in self.running
+        ) >= self.scheduler_config.prefill_schedule_min_decodes
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -834,7 +836,12 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if defer_prefills and request.is_prefill_chunk:
+            if (
+                defer_prefills
+                and request.is_prefill_chunk
+                and request.num_tokens - request.num_computed_tokens
+                > self.scheduler_config.prefill_schedule_free_tokens
+            ):
                 # DP prefill balancing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
                 req_index += 1
@@ -1392,6 +1399,8 @@ class Scheduler(SchedulerInterface):
                 elif (
                     defer_prefills
                     and effective_computed_tokens < request.num_tokens - 1
+                    and request.num_tokens - effective_computed_tokens
+                    > self.scheduler_config.prefill_schedule_free_tokens
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.

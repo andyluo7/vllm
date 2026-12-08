@@ -272,6 +272,14 @@ class SchedulerConfig:
     backstop: holds usually end sooner on `prefill_hold_ttft_weight`. A prompt
     that takes several steps to prefill can be held this long before each of
     them."""
+    prefill_schedule_min_decodes: int = Field(default=1, ge=1)
+    """`prefill_schedule_interval` defers prefill only on steps with at least
+    this many decoding requests: below it, prefill is admitted on every step."""
+
+    prefill_schedule_free_tokens: int = Field(default=0, ge=0)
+    """`prefill_schedule_interval` never defers a prefill with at most this many
+    tokens left to compute (after prefix caching): a short prefill stalls the
+    decodes it shares a step with only briefly."""
 
     cache_aware_admission_window: int = Field(default=0, ge=0)
     """Look-ahead window for cache-aware admission. Within the first N waiting
@@ -391,6 +399,8 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
+            "prefill_schedule_min_decodes",
+            "prefill_schedule_free_tokens",
             "async_scheduling",
             "stream_interval",
         }
