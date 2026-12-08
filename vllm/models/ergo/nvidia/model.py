@@ -38,15 +38,15 @@ from .ops.norm import residual_norm
 
 
 def _fused_ar_norm(vllm_config: VllmConfig) -> bool:
-    """Whether the TP8 all-reduces run inside the sublayer boundary kernel."""
+    """Whether the TP all-reduces run inside the sublayer boundary kernel."""
     parallel_config = vllm_config.parallel_config
     if not envs.VLLM_ROCM_ERGO_FUSED_AR_NORM:
         return False
     reason = None
     if not current_platform.is_rocm() or amd_kernels_boundary() is None:
         reason = "it needs ROCm and the amd-kernels package"
-    elif parallel_config.tensor_parallel_size != 8:
-        reason = "it needs tensor parallelism over exactly 8 ranks"
+    elif parallel_config.tensor_parallel_size not in (4, 8):
+        reason = "it needs tensor parallelism over 4 or 8 ranks"
     elif not parallel_config.enable_expert_parallel:
         reason = "it needs expert parallelism (whole expert rows per rank)"
     elif parallel_config.use_sequence_parallel_moe:

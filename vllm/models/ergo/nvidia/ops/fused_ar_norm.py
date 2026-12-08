@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""TP8 all-reduce fused into the Ergo sublayer boundary on ROCm (amd-kernels,
-FlyDSL): the row-parallel partials of the branch (and of the shared expert)
-are reduced over the eight TP ranks and normalized in one launch, in place of
-an all-reduce per partial and the Triton `ergo_residual_norm`."""
+"""TP4 / TP8 all-reduce fused into the Ergo sublayer boundary on ROCm
+(amd-kernels, FlyDSL): the row-parallel partials of the branch (and of the
+shared expert) are reduced over the TP ranks and normalized in one launch, in
+place of an all-reduce per partial and the Triton `ergo_residual_norm`."""
 
 import functools
 
@@ -130,7 +130,7 @@ def allreduce_residual_norm(
     shared: torch.Tensor | None = None,
     shared_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`residual_norm` of the TP8 all-reduced `branch` (and `shared`), given
+    """`residual_norm` of the TP all-reduced `branch` (and `shared`), given
     their unreduced row-parallel partials."""
     branch = branch.contiguous()
     shared = None if shared is None else shared.contiguous()
