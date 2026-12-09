@@ -11,6 +11,7 @@ the launches for every width compile before graph capture."""
 
 from __future__ import annotations
 
+import os
 import weakref
 
 import torch
@@ -24,8 +25,44 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 logger = init_logger(__name__)
 
 DEADLINE_S = 20.0
+# Steps of up to 8 rows (one request's verify step at k <= 7): served at c2
+# (14 rows) the launch lost 4.5 % to the stock path, at c1 it won 4 %.
+MAX_ROWS = 8
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
-             "v_out")  # fmt: skip
+             "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
+
+
+def _kv_target(attn):
+    """(kv mode, cache, slot mapping, k scale, v scale) for the launch to
+    insert the next layer's k / v itself: one KV head, `[blocks, 1,
+    block_size, 2 D]` contiguous (bf16: 1, fp8: 2); (0, ...) otherwise
+    (`VLLM_ERGO_MONO_KV=0`), and the attention updates its cache."""
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+
+    if os.environ.get("VLLM_ERGO_MONO_KV", "1") != "1":
+        return (0,)
+    _, layer, cache, slots = get_attention_context(attn.layer_name)
+    if (
+        slots is None
+        or cache.dim() != 4
+        or cache.shape[1] != 1
+        or cache.shape[-1] != 2 * layer.head_size
+        or not cache.is_contiguous()
+    ):
+        return (0,)
+    return (1 if cache.element_size() == 2 else 2, cache, slots, layer._k_scale,
+            layer._v_scale)  # fmt: skip
+
+
+def _attend_cached(attn, q, k, v):
+    """The attention on k / v the launch already wrote to the cache: the
+    shared-cache path, which skips the cache update."""
+    saved = attn.kv_sharing_target_layer_name
+    attn.kv_sharing_target_layer_name = attn.layer_name
+    try:
+        return attn(q, k, v)
+    finally:
+        attn.kv_sharing_target_layer_name = saved
 
 
 def config_refusals(vllm_config) -> list[str]:
@@ -63,7 +100,7 @@ def _layer_tensors(layer, next_norm) -> dict:
         "attn_bc": layer.post_attention_residual.branch_coefficient,
         "attn_rc": layer.post_attention_residual.residual_coefficient,
         "ffn_w": layer.ffn_norm.weight,
-        "w_gate": moe.gate.weight,
+        "w_gate": moe.gate_kernel,
         "router_bias": moe.router_bias,
         "w_su": moe.shared_up_proj.weight,
         "w_sd": moe.shared_down_proj.weight,
@@ -132,20 +169,13 @@ class ErgoMono:
     epoch), a scratch buffer a width and every MoE layer's tensors."""
 
     def __init__(self, model, vllm_config) -> None:
-        from vllm.models.ergo.nvidia.moe import ErgoMoE
-
-        from . import layout as L
         from .common import guard
         from .common.peer import PeerBuffer
-        from .layer import (
-            BLOCKS,
-            LayerBuild,
-            arm_peer_regions,
-            build_layer,
-            peer_buffer_bytes,
-            scratch_bytes,
-            scratch_layout,
-        )
+        from .layer import BLOCKS, LayerBuild, arm_peer_regions, build_layer
+        from .layer import peer_buffer_bytes
+        from .layer import scratch_bytes, scratch_layout
+        from . import layout as L
+        from vllm.models.ergo.nvidia.moe import ErgoMoE
 
         reasons = _weight_refusals(model)
         if not tp_agree(not reasons):
@@ -166,8 +196,10 @@ class ErgoMono:
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
-        self.widths = tuple(range(1, L.MAX_TOKENS + 1))
-        eps = model.layers[0].post_attention_norm.variance_epsilon
+        # the widths the launch beats the stock layer at (VLLM_ERGO_MONO_MAX_ROWS)
+        max_rows = int(os.environ.get("VLLM_ERGO_MONO_MAX_ROWS", MAX_ROWS))
+        self.widths = tuple(range(1, min(max_rows, L.MAX_TOKENS) + 1))
+        eps = model.layers[0].post_attention_norm.eps
         self.keys = {s: LayerBuild(tokens=s, eps=eps) for s in self.widths}
         self.scratch = {
             s: torch.zeros(scratch_bytes(scratch_layout(s)), dtype=torch.uint8, device=device)
@@ -183,8 +215,6 @@ class ErgoMono:
         }
         # the next layer's q, k, v from the launch when that layer is a launch
         # too (`VLLM_ERGO_MONO_FRONT=0`: its stock front)
-        import os
-
         cos_sin = next(
             ly.attention.rotary_emb.cos_sin_cache
             for ly in model.layers
@@ -233,6 +263,7 @@ class ErgoMono:
         aux = []
         n = len(model.layers)
         qkv = None  # this layer's q, k, v from the previous launch
+        kv_done = False  # ... and its k / v already in its cache
         for i, layer in enumerate(model.layers):
             if i in model.aux_hidden_state_layers:
                 aux.append(residual.to(self.dtype))
@@ -242,6 +273,8 @@ class ErgoMono:
                 continue
             if qkv is None:
                 core = layer.attention.core(positions, hidden)
+            elif kv_done:
+                core = _attend_cached(layer.attention.attn, *qkv)
             else:
                 core = layer.attention.attn(*qkv)
             out = torch.empty(s, residual.shape[1], dtype=self.dtype, device=residual.device)
@@ -255,17 +288,21 @@ class ErgoMono:
                 )
                 ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
                       "v_out": qkv[2]}  # fmt: skip
+                kvt = _kv_target(model.layers[i + 1].attention.attn)
+                kv = kvt[0]
+                ft |= dict(zip(("kv_cache", "slot_mapping", "k_scale", "v_scale"),
+                               kvt[1:] if kv else (out,) * 4))  # fmt: skip
             else:
-                qkv = None
+                qkv, kv = None, 0
                 ft = {n_: out for n_ in FRONT_ABI}  # unread
             run_layer(
                 self.keys[s],
                 {**self.tensors[i], **ft, "core": core, "residual": residual,
                  "out": out, "res_out": res_out},
                 scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
-                epoch=self.epoch, layer=i, front=front is not None, rope=rope,
+                epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
             )  # fmt: skip
-            residual, hidden = res_out, out
+            residual, hidden, kv_done = res_out, out, kv != 0
         return (hidden, aux) if aux else hidden
 
     def close(self) -> None:

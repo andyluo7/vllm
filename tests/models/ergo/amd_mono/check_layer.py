@@ -236,6 +236,7 @@ def main():
     ap.add_argument("--hot", type=int, default=0, help="experts favored by the router")
     ap.add_argument("--front", action="store_true", help="the next attention front")
     ap.add_argument("--rope", action="store_true", help="... of a sliding-window layer")
+    ap.add_argument("--kv", type=int, default=0, help="k / v into a cache: 1 bf16, 2 fp8")
     args = ap.parse_args()
 
     group = dist.new_group(backend="gloo")
@@ -270,6 +271,16 @@ def main():
             for n_, width in (("q_out", QKV - 2 * L.HEAD_DIM), ("k_out", L.HEAD_DIM),
                               ("v_out", L.HEAD_DIM)):
                 tensors[n_] = torch.zeros(s, width, dtype=BF, device=DEV)
+            blocks, bs = 64, 16
+            cache_dtype = torch.uint8 if args.kv == 2 else BF
+            tensors["kv_cache"] = torch.zeros(blocks, 1, bs, 2 * L.HEAD_DIM, dtype=cache_dtype,
+                                              device=DEV)
+            slots = torch.randperm(blocks * bs, generator=g, device=DEV)[:s]
+            if s > 2:
+                slots[-1] = -1  # a padding token
+            tensors["slot_mapping"] = slots.to(torch.int64)
+            tensors["k_scale"] = torch.full((1,), 0.5, device=DEV)
+            tensors["v_scale"] = torch.full((1,), 2.0, device=DEV)
             epoch[:1].add_(1)
             torch.cuda.synchronize()
             dist.barrier(group)
@@ -277,6 +288,7 @@ def main():
             K.run_layer(
                 key, tensors, scratch=scratch, peers=peer.addresses, rank=rank,
                 epoch=epoch, layer=0, front=args.front, rope=args.rope,
+                kv=args.kv,
             )  # fmt: skip
             torch.cuda.synchronize()
             if args.nostop:
@@ -344,6 +356,22 @@ def main():
                                   (("q_out", fq), ("k_out", fk), ("v_out", fv)))
                     msgs += [f"q {cq:.6f} k {ck:.6f} v {cv:.6f}"]
                     ok &= min(cq, ck, cv) > 0.9999
+                if args.front and args.kv:
+                    cache = tensors["kv_cache"].view(-1, 2 * L.HEAD_DIM)
+                    live = tensors["slot_mapping"] >= 0
+                    got_kv = cache[tensors["slot_mapping"][live]]
+                    kk, vv = tensors["k_out"][live], tensors["v_out"][live]
+                    if args.kv == 2:
+                        f8 = torch.float8_e4m3fn
+                        want = torch.cat([(kk.float() / 0.5).to(f8).view(torch.uint8),
+                                          (vv.float() / 2.0).to(f8).view(torch.uint8)], -1)
+                    else:
+                        want = torch.cat([kk, vv], -1)
+                    same = float((got_kv == want).float().mean())
+                    untouched = int(cache.view(torch.uint8).float().abs().sum()) - int(
+                        got_kv.view(torch.uint8).float().abs().sum())
+                    msgs += [f"kv== {same:.4f} other {untouched}"]
+                    ok &= same > 0.999 and untouched == 0
             ok_all &= ok
             log(f"s={s} step={step} " + " ".join(msgs) + (" ok" if ok else " FAIL"))
         if args.bench:
@@ -356,7 +384,7 @@ def main():
                     K.run_layer(
                         key, tensors, scratch=scratch, peers=peer.addresses,
                         rank=rank, epoch=epoch, layer=i % 64, front=args.front,
-                        rope=args.rope,
+                        rope=args.rope, kv=args.kv,
                     )  # fmt: skip
             for _ in range(2):
                 torch.cuda.synchronize()

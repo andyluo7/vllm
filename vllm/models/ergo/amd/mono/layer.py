@@ -111,6 +111,10 @@ ABI = (
     "q_out",
     "k_out",
     "v_out",
+    "kv_cache",
+    "slot_mapping",
+    "k_scale",
+    "v_scale",
     "scratch",
     "peers",
     "rank",
@@ -118,6 +122,7 @@ ABI = (
     "layer",
     "front",
     "rope",
+    "kv",
 )
 
 
@@ -146,8 +151,7 @@ def scratch_layout(s: int) -> dict:
             "ugf": L.LOCAL * E.UG_GROUPS,
             "ssqe": picks * BLOCKS,
             "rstd": picks,
-            "fpart": F.GROUPS * s * L.ROWS,
-            "fqkv": s * F.QKV_ROWS,
+            "fpart": s * F.QKV_ROWS * F.PARTS,
             "outf": NRED,
         }.items()
     )
@@ -167,7 +171,7 @@ def scratch_layout(s: int) -> dict:
 
 MAILBOXES = (
     "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
-    "ugf", "ssqe", "rstd", "fpart", "fqkv", "outf",
+    "ugf", "ssqe", "rstd", "fpart", "outf",
 )  # fmt: skip
 BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
 
@@ -300,6 +304,10 @@ def build_layer(key: LayerBuild):
         q_out: Int64,
         k_out: Int64,
         v_out: Int64,
+        kv_cache: Int64,
+        slot_mapping: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         peers: Int64,
         rank: Int32,
@@ -307,6 +315,7 @@ def build_layer(key: LayerBuild):
         layer: Int32,
         front: Int32,
         rope: Int32,
+        kv: Int32,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -392,6 +401,11 @@ def build_layer(key: LayerBuild):
                     "k_out": k_out,
                     "v_out": v_out,
                     "rope": rope,
+                    "kv_cache": kv_cache,
+                    "slot_mapping": slot_mapping,
+                    "k_scale": k_scale,
+                    "v_scale": v_scale,
+                    "kv": kv,
                 },
             }
             for region in MAILBOXES:
@@ -506,6 +520,10 @@ def build_layer(key: LayerBuild):
         q_out: Int64,
         k_out: Int64,
         v_out: Int64,
+        kv_cache: Int64,
+        slot_mapping: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         peers: Int64,
         rank: Int32,
@@ -513,6 +531,7 @@ def build_layer(key: LayerBuild):
         layer: Int32,
         front: Int32,
         rope: Int32,
+        kv: Int32,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -548,6 +567,10 @@ def build_layer(key: LayerBuild):
             q_out,
             k_out,
             v_out,
+            kv_cache,
+            slot_mapping,
+            k_scale,
+            v_scale,
             scratch,
             peers,
             rank,
@@ -555,6 +578,7 @@ def build_layer(key: LayerBuild):
             layer,
             front,
             rope,
+            kv,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     _BUILT[key] = launch
@@ -563,12 +587,13 @@ def build_layer(key: LayerBuild):
 
 def run_layer(
     key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer,
-    front=False, rope=False,
+    front=False, rope=False, kv=0,
 ):  # fmt: skip
     """One launch: `tensors` maps every tensor name of `ABI` to its tensor
     (vLLM's weights in place). `front`: also the next layer's q, k, v (its
     `w_qkv` ... `v_out`; without it they are any tensors), `rope` on a
-    sliding-window next layer."""
+    sliding-window next layer; `kv` 1 (bf16) / 2 (fp8): also k, v into the
+    next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
     vals = {n: t.data_ptr() for n, t in tensors.items()}
     vals |= {
         "scratch": scratch.data_ptr(),
@@ -578,6 +603,7 @@ def run_layer(
         "layer": layer,
         "front": int(front),
         "rope": int(rope),
+        "kv": int(kv),
     }
     missing = set(ABI) - set(vals)
     L.need(not missing, f"missing launch arguments {sorted(missing)}")
