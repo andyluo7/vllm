@@ -33,11 +33,11 @@ FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
 
-def _kv_target(attn):
+def _kv_target(attn, kvh: int):
     """(kv mode, cache, slot mapping, k scale, v scale) for the launch to
-    insert the next layer's k / v itself: one KV head, `[blocks, 1,
-    block_size, 2 D]` contiguous (bf16: 1, fp8: 2); (0, ...) otherwise
-    (`VLLM_ERGO_MONO_KV=0`), and the attention updates its cache."""
+    insert the next layer's k / v itself: `[blocks, kvh, block_size, 2 D]`
+    contiguous (bf16: 1, fp8: 2); (0, ...) otherwise (`VLLM_ERGO_MONO_KV=0`),
+    and the attention updates its cache."""
     from vllm.model_executor.layers.attention.attention import get_attention_context
 
     if os.environ.get("VLLM_ERGO_MONO_KV", "1") != "1":
@@ -46,7 +46,7 @@ def _kv_target(attn):
     if (
         slots is None
         or cache.dim() != 4
-        or cache.shape[1] != 1
+        or cache.shape[1] != kvh
         or cache.shape[-1] != 2 * layer.head_size
         or not cache.is_contiguous()
     ):
@@ -76,8 +76,8 @@ def config_refusals(vllm_config) -> list[str]:
     reasons = []
     if not current_platform.is_rocm():
         reasons.append("needs ROCm")
-    if pc.tensor_parallel_size != L.TP or not pc.enable_expert_parallel:
-        reasons.append(f"needs TP {L.TP} with expert parallelism")
+    if pc.tensor_parallel_size not in L.SUPPORTED_TPS or not pc.enable_expert_parallel:
+        reasons.append(f"needs TP in {L.SUPPORTED_TPS} with expert parallelism")
     if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
@@ -101,7 +101,7 @@ def _layer_tensors(layer, next_norm) -> dict:
         "attn_bc": layer.post_attention_residual.branch_coefficient,
         "attn_rc": layer.post_attention_residual.residual_coefficient,
         "ffn_w": layer.ffn_norm.weight,
-        "w_gate": moe.gate_kernel,
+        "w_gate": moe.gate.weight,
         "router_bias": moe.router_bias,
         "w_su": moe.shared_up_proj.weight,
         "w_sd": moe.shared_down_proj.weight,
@@ -129,7 +129,7 @@ def _front_tensors(attention, cos_sin) -> dict:
     }
 
 
-def _weight_refusals(model) -> list[str]:
+def _weight_refusals(model, tp_size: int) -> list[str]:
     from vllm.models.ergo.nvidia.moe import ErgoMoE
 
     from ..akr_experts import contiguous_expert_offset
@@ -137,18 +137,19 @@ def _weight_refusals(model) -> list[str]:
 
     reasons = []
     rank = get_tp_group().rank_in_group
+    local = L.local(tp_size)
     for i, layer in enumerate(model.layers):
         moe = layer.feed_forward
         if not isinstance(moe, ErgoMoE):
             continue
-        if contiguous_expert_offset(moe) != rank * L.LOCAL:
+        if contiguous_expert_offset(moe) != rank * local:
             reasons.append(f"layer {i}: experts not contiguous by rank")
         try:
             t = _layer_tensors(layer, model.norm)
         except AttributeError as err:
             reasons.append(f"layer {i}: {err}")
             break
-        if t["w13"].numel() != L.LOCAL * L.w1_expert_bytes():
+        if t["w13"].numel() != local * L.w1_expert_bytes():
             reasons.append(f"layer {i}: routed experts are not MXFP4 (AITER)")
         if t["w_o"].dtype != torch.bfloat16 or t["w_su"].dtype != torch.bfloat16:
             reasons.append(f"layer {i}: wo and the shared expert must be bf16")
@@ -178,17 +179,21 @@ class ErgoMono:
         from . import layout as L
         from vllm.models.ergo.nvidia.moe import ErgoMoE
 
-        reasons = _weight_refusals(model)
+        tp = get_tp_group()
+        self.tp_size = tp.world_size
+        self.kvh = L.kvh(self.tp_size)
+        reasons = _weight_refusals(model, self.tp_size)
         if not tp_agree(not reasons):
             raise ValueError(
                 "Ergo --monokernel: " + ("; ".join(reasons) or "refused on another rank")
             )
-        tp = get_tp_group()
         self.rank = tp.rank_in_group
         device = model.layers[0].post_attention_norm.weight.device
         self.model = model
         self.dtype = model.dtype
-        self.peer = PeerBuffer(peer_buffer_bytes(), tp.cpu_group, self.rank, L.TP, device)
+        self.peer = PeerBuffer(
+            peer_buffer_bytes(self.tp_size), tp.cpu_group, self.rank, self.tp_size, device
+        )
         arm_peer_regions(self.peer)
         torch.accelerator.synchronize()
         torch.distributed.barrier(group=tp.cpu_group)
@@ -200,10 +205,16 @@ class ErgoMono:
         # the widths the launch beats the stock layer at (VLLM_ERGO_MONO_MAX_ROWS)
         max_rows = int(os.environ.get("VLLM_ERGO_MONO_MAX_ROWS", MAX_ROWS))
         self.widths = tuple(range(1, min(max_rows, L.MAX_TOKENS) + 1))
-        eps = model.layers[0].post_attention_norm.eps
-        self.keys = {s: LayerBuild(tokens=s, eps=eps) for s in self.widths}
+        eps = model.layers[0].post_attention_norm.variance_epsilon
+        kv_bs = vllm_config.cache_config.block_size
+        self.keys = {
+            s: LayerBuild(tokens=s, tp=self.tp_size, kv_block_size=kv_bs, eps=eps)
+            for s in self.widths
+        }
         self.scratch = {
-            s: torch.zeros(scratch_bytes(scratch_layout(s)), dtype=torch.uint8, device=device)
+            s: torch.zeros(
+                scratch_bytes(scratch_layout(s, self.tp_size)), dtype=torch.uint8, device=device
+            )
             for s in self.widths
         }
         n = len(model.layers)
@@ -248,6 +259,10 @@ class ErgoMono:
         )
 
     def forward(self, input_ids, positions, inputs_embeds=None):
+        with torch.compiler.set_stance("force_eager"):
+            return self._forward_eager(input_ids, positions, inputs_embeds)
+
+    def _forward_eager(self, input_ids, positions, inputs_embeds=None):
         from .layer import run_layer
 
         model = self.model
@@ -255,10 +270,7 @@ class ErgoMono:
         logger.info_once("Ergo monokernel: capturing %d rows", s)
         self.epoch[:1].add_(1)
         if inputs_embeds is None:
-            # eager: the embedding's masked-input helper is torch.compiled and
-            # would compile and autotune inside the graph capture
-            with torch.compiler.set_stance("force_eager"):
-                inputs_embeds = model.embed_input_ids(input_ids)
+            inputs_embeds = model.embed_input_ids(input_ids)
         residual = inputs_embeds.float()
         hidden = model.layers[0].attention_norm(residual).to(self.dtype)
         aux = []
@@ -282,14 +294,14 @@ class ErgoMono:
             res_out = torch.empty_like(residual)
             front, rope = self.front.get(i, (None, False))
             if front is not None:
-                d = layer.attention.head_dim
+                kv_w = self.kvh * layer.attention.head_dim
                 qkv = tuple(
                     torch.empty(s, w, dtype=self.dtype, device=residual.device)
-                    for w in (layer.attention.q_size, d, d)
+                    for w in (layer.attention.q_size, kv_w, kv_w)
                 )
                 ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
                       "v_out": qkv[2]}  # fmt: skip
-                kvt = _kv_target(model.layers[i + 1].attention.attn)
+                kvt = _kv_target(model.layers[i + 1].attention.attn, self.kvh)
                 kv = kvt[0]
                 ft |= dict(zip(("kv_cache", "slot_mapping", "k_scale", "v_scale"),
                                kvt[1:] if kv else (out,) * 4))  # fmt: skip

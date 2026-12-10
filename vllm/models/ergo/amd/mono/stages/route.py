@@ -22,7 +22,7 @@ from vllm.models.ergo.amd.mono.ops import (
 )
 from vllm.models.ergo.amd.mono.stages import gemv
 
-E, TOPK, LOCAL = L.EXPERTS, L.TOPK, L.LOCAL
+E, TOPK = L.EXPERTS, L.TOPK
 H, ROWS = L.HIDDEN, L.ROWS
 R_PARTS = 4
 R_K = H // R_PARTS
@@ -44,24 +44,28 @@ def stage_router(c, task, ops):
     put fp32 partials to RPART; part 0 adds them in part order -> RLOG."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     i, q = task // R_PARTS, task % R_PARTS
-    acc = gemv.mfmas_global(lane, wave, c["xbuf"], H, q * R_K, R_K, s, ops)
-    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
-    gpu.barrier()
-    if q > 0:  # noqa: SIM102
-        if tid < ROWS * s:
-            r, t = tid % ROWS, tid // ROWS
-            c["put"](c["rpart"], ((i * R_PARTS + q) * s + t) * ROWS + r, row_sum(red, r, t))
-    if q == 0:  # noqa: SIM102
-        if tid < ROWS * s:
-            r, t = tid % ROWS, tid // ROWS
-            got = c["poll"](
-                [(c["rpart"], ((i * R_PARTS + qq) * s + t) * ROWS + r, 1) for qq in range(1, R_PARTS)]
-            )
-            v = row_sum(red, r, t)
-            for qq in range_constexpr(R_PARTS - 1):
-                v = v + got[qq][0].bitcast(fx.Float32)
-            c["put"](c["rlog"], t * E + i * ROWS + r, v)
-    gpu.barrier()
+    accs = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, q * R_K, R_K, s, ops)
+    for tm in range_constexpr(len(accs)):
+        fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
+        gpu.barrier()
+        t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
+        if q > 0:  # noqa: SIM102
+            if tid < ROWS * t_cnt:
+                r, ti = tid % ROWS, tid // ROWS
+                t = tm * L.TILE_M + ti
+                c["put"](c["rpart"], ((i * R_PARTS + q) * s + t) * ROWS + r, row_sum(red, r, ti))
+        if q == 0:  # noqa: SIM102
+            if tid < ROWS * t_cnt:
+                r, ti = tid % ROWS, tid // ROWS
+                t = tm * L.TILE_M + ti
+                got = c["poll"](
+                    [(c["rpart"], ((i * R_PARTS + qq) * s + t) * ROWS + r, 1) for qq in range(1, R_PARTS)]
+                )
+                v = row_sum(red, r, ti)
+                for qq in range_constexpr(R_PARTS - 1):
+                    v = v + got[qq][0].bitcast(fx.Float32)
+                c["put"](c["rlog"], t * E + i * ROWS + r, v)
+        gpu.barrier()
 
 
 @traced
@@ -117,35 +121,37 @@ def load_union(c):
     """The LDS route -> U, the union of this rank's picked experts in expert
     order: `expert[slot]` (local id), `kof[slot][t]` (token t's pick index of
     that expert, -1 if none). Returns |U|."""
-    s, tid, lane, wave, rt = c["S"], c["tid"], c["lane"], c["wave"], c["rt"]
-    off = c["rank"] * LOCAL
-    for i in range_constexpr((LOCAL * L.MAX_TOKENS + THREADS - 1) // THREADS):
+    s, tid, lane, wave, rt, local, sp = (
+        c["S"], c["tid"], c["lane"], c["wave"], c["rt"], c["local"], c["s_pad"]
+    )
+    off = c["rank"] * local
+    for i in range_constexpr((local * sp + THREADS - 1) // THREADS):
         j = tid + THREADS * i
-        if j < LOCAL * L.MAX_TOKENS:
+        if j < local * sp:
             fx.ptr_store(fx.Int32(-1), rt["kof"] + j)
-    if tid < LOCAL:
+    if tid < local:
         fx.ptr_store(fx.Int32(0), rt["flag"] + tid)
     gpu.barrier()
     if tid < s * TOPK:
         le = fx.ptr_load(rt["route"] + ((tid // TOPK) * 2 * TOPK + tid % TOPK)) - off
-        if (le >= 0) & (le < LOCAL):
+        if (le >= 0) & (le < local):
             fx.ptr_store(fx.Int32(1), rt["flag"] + le)
     gpu.barrier()
     f = fx.Int32(0)
-    if tid < LOCAL:
+    if tid < local:
         f = fx.ptr_load(rt["flag"] + tid)
     slot, tot = block_excl_scan(f, lane, wave, rt["scan"])
     gpu.barrier()
-    if (tid < LOCAL) & (f == 1):
+    if (tid < local) & (f == 1):
         fx.ptr_store(slot, rt["flag"] + tid)
         fx.ptr_store(fx.Int32(tid), rt["expert"] + slot)
     gpu.barrier()
     if tid < s * TOPK:
         t, k = tid // TOPK, tid % TOPK
         le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - off
-        if (le >= 0) & (le < LOCAL):
+        if (le >= 0) & (le < local):
             sl = fx.ptr_load(rt["flag"] + le)
-            fx.ptr_store(fx.Int32(k), rt["kof"] + (sl * L.MAX_TOKENS + t))
+            fx.ptr_store(fx.Int32(k), rt["kof"] + (sl * sp + t))
     gpu.barrier()
     return uniform(tot)
 

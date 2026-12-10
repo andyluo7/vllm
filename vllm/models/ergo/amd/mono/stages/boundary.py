@@ -99,61 +99,70 @@ def fp8x2(a, b, code):
 # ---------------------------------------------------------------- wo
 def o_loads(c, rg):
     """wo rows 16 rg .. (K = CORE): this wave's weights."""
-    return gemv.loads(c["lane"], c["wave"], c["args"]["w_o"], rg * L.ROWS, L.CORE)
+    return gemv.loads(c["lane"], c["wave"], c["args"]["w_o"], rg * L.ROWS, c["core"])
 
 
 @traced
 def stage_o(c, rg, ops):
-    """wo rows 16 rg .. on the core rows in LDS -> bf16 partials -> every
-    rank's AR1, this rank's slot (a thread: token, row pair)."""
-    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
-    xrow = L.CORE + gemv.LDS_PAD
-    acc = gemv.mfmas(lane, wave, c["xl"], xrow, L.CORE, s, ops)
-    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
-    gpu.barrier()
-    if tid < s * (L.ROWS // 2):
-        i = tid // (L.ROWS // 2)
-        rp = tid % (L.ROWS // 2)
-        v0 = bf16_round(row_sum(red, 2 * rp, i))
-        v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
-        AR.push(c, "ar1", i, rg * L.ROWS + 2 * rp, [v0, v1])
-    gpu.barrier()
+    """wo rows 16 rg .. on the core rows (LDS for s <= 16, L2 global above)
+    -> bf16 partials -> every rank's AR1, this rank's slot."""
+    s, tid, lane, wave, red, core = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["core"]
+    if fx.const_expr(s <= L.TILE_M):
+        xrow = core + gemv.LDS_PAD
+        accs = [gemv.mfmas(lane, wave, c["xl"], xrow, core, s, ops)]
+    else:
+        accs = gemv.mfmas_global_tiles(lane, wave, c["args"]["core"], core, 0, core, s, ops)
+    for tm in range_constexpr(len(accs)):
+        fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
+        gpu.barrier()
+        t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
+        if tid < t_cnt * (L.ROWS // 2):
+            i = tid // (L.ROWS // 2)
+            rp = tid % (L.ROWS // 2)
+            v0 = bf16_round(row_sum(red, 2 * rp, i))
+            v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
+            AR.push(c, "ar1", tm * L.TILE_M + i, rg * L.ROWS + 2 * rp, [v0, v1])
+        gpu.barrier()
 
 
 def o_issue(c):
-    """The core rows (16 B a thread) and this CTA's wo weights (rows 16 (bid +
-    256 j) ..), issued first: loads return in issue order, so a prefetch
-    issued after them does not hold them back."""
-    s, tid = c["S"], c["tid"]
-    words = s * L.CORE // 8
-    core = [
-        fx.Vector(
-            bo.buffer_load(
-                rsrc(c["args"]["core"]),
-                fx.min(tid + 512 * i, words - 1) * 4,
-                vec_width=4,
-                dtype=T.i32,
+    """The core rows (16 B a thread, when s <= 16) and this CTA's wo weights
+    (rows 16 (bid + 256 j) ..), issued first: loads return in issue order, so
+    a prefetch issued after them does not hold them back."""
+    s, tid, core_k = c["S"], c["tid"], c["core"]
+    if s <= L.TILE_M:
+        words = s * core_k // 8
+        core = [
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(c["args"]["core"]),
+                    fx.min(tid + 512 * i, words - 1) * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                )
             )
-        )
-        for i in range(-(-words // 512))
-    ]
+            for i in range(-(-words // 512))
+        ]
+    else:
+        core = []
     return core, [o_loads(c, c["bid"] + 256 * j) for j in range(2)]
 
 
 @traced
 def run_oproj(c, issued):
     """This CTA's wo tasks on the core rows (`o_issue`'s loads)."""
-    s, tid = c["S"], c["tid"]
+    s, tid, core_k = c["S"], c["tid"], c["core"]
     core, oops = issued
-    words = s * L.CORE // 8
-    xrow = L.CORE + gemv.LDS_PAD
-    for i in range_constexpr(len(core)):
-        e = fx.min(tid + 512 * i, words - 1)
-        if tid + 512 * i < words:
-            fx.ptr_store(
-                core[i], c["xl"] + (e // (L.CORE // 8) * xrow + e % (L.CORE // 8) * 8) // 2
-            )
-    gpu.barrier()
+    if fx.const_expr(s <= L.TILE_M):
+        words = s * core_k // 8
+        xrow = core_k + gemv.LDS_PAD
+        for i in range_constexpr(len(core)):
+            e = fx.min(tid + 512 * i, words - 1)
+            if tid + 512 * i < words:
+                fx.ptr_store(
+                    core[i], c["xl"] + (e // (core_k // 8) * xrow + e % (core_k // 8) * 8) // 2
+                )
+        gpu.barrier()
     for j in range_constexpr(len(oops)):
         stage_o(c, c["bid"] + 256 * j, oops[j])
 

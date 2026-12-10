@@ -38,17 +38,24 @@ from vllm.models.ergo.amd.mono.stages import gemv
 from vllm.models.ergo.amd.mono.stages.boundary import fp8x2
 
 H, ROWS, D = L.HIDDEN, L.ROWS, L.HEAD_DIM
-QH = L.HEADS // L.TP  # 8 q heads a rank
-KVH = L.KV_HEADS // L.TP  # 1 kv head a rank
-QKV_ROWS = (QH + 2 * KVH) * D  # 1280
-GROUPS = QKV_ROWS // ROWS  # 80
 TASK_GROUPS = 2  # row groups a task: the token rows read once for both
 PARTS = 4
 PART_K = H // PARTS
-TASKS = GROUPS // TASK_GROUPS * PARTS  # 160
-HEADS = QH + 2 * KVH  # 10: q heads, k, v
+GEMV_CTAS = 160  # CTAs F0 .. N0 - 1 (1 task/CTA at TP8, 2 at TP4)
 F0 = L.NRED  # the GEMV tasks' CTAs: 64 .. 223
-N0 = F0 + TASKS  # the head tasks' CTAs: 224 .. 233
+N0 = F0 + GEMV_CTAS  # the head tasks' CTAs: 224 .. 224 + heads - 1
+
+
+def qkv_rows(tp: int = L.TP) -> int:
+    return L.qkv_rows(tp)
+
+
+def heads(tp: int = L.TP) -> int:
+    return L.qh(tp) + 2 * L.kvh(tp)
+
+
+def tasks(tp: int = L.TP) -> int:
+    return (qkv_rows(tp) // ROWS) // TASK_GROUPS * PARTS  # 160 (TP8), 320 (TP4)
 
 
 def f32_of(w):
@@ -79,29 +86,37 @@ def wait_out(c):
 
 
 def _mfmas(lane, wave, x, k0, s, ops):
-    """`gemv.mfmas_global` for every row group of `ops` on one read of the
-    token rows (bf16 `[s, H]` at `x`, columns k0 .. k0 + PART_K)."""
+    """`gemv.mfmas_global` for every row group of `ops` across `nt` 16-token
+    tiles on one read of the weights and one read of each token row for both
+    row groups (bf16 `[s, H]` at `x`, columns k0 .. k0 + PART_K)."""
+    nt = L.ntiles(s)
     per, n = gemv.chunks(PART_K)
     g = lane // ROWS
-    t = fx.min(lane % ROWS, s - 1)
     r_x = rsrc(x)
-    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in ops]
+    accs = [
+        [fx.Vector.filled(4, 0.0, fx.Float32) for _ in ops]
+        for _ in range(nt)
+    ]
     for i in range_constexpr(per):
         kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
         for q in range_constexpr(4):
-            xb = fx.Vector(
-                bo.buffer_load(r_x, (t * H + k0 + kk + 32 * q) // 2, vec_width=4,
-                               dtype=T.i32, cache_modifier=CM_DEV)
-            )  # fmt: skip
-            if const_expr(gemv.const_live(per, n)):
-                live = wave + WAVES * i < n
-                xb = fx.Vector.from_elements(
-                    [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
-                )
-            for j in range_constexpr(len(ops)):
-                accs[j] = mfma_bf16(
-                    ops[j][i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), accs[j]
-                )
+            for tm in range_constexpr(nt):
+                t = fx.min(tm * L.TILE_M + lane % ROWS, s - 1)
+                xb = fx.Vector(
+                    bo.buffer_load(r_x, (t * H + k0 + kk + 32 * q) // 2, vec_width=4,
+                                   dtype=T.i32, cache_modifier=CM_DEV)
+                )  # fmt: skip
+                if const_expr(gemv.const_live(per, n)):
+                    live = wave + WAVES * i < n
+                    xb = fx.Vector.from_elements(
+                        [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
+                    )
+                for j in range_constexpr(len(ops)):
+                    accs[tm][j] = mfma_bf16(
+                        ops[j][i][q].bitcast(fx.BFloat16),
+                        xb.bitcast(fx.BFloat16),
+                        accs[tm][j],
+                    )
     return accs
 
 
@@ -110,24 +125,31 @@ def stage_gemv(c, task, ops):
     """GEMV task (g, q) on `out`'s K part q (device scope): fp32 partials of
     its 32 rows -> FPART [token][row][part]; the head tasks add the parts."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
+    qr = qkv_rows(c["tp"])
     g, q = _task(task)
     accs = _mfmas(lane, wave, c["args"]["out"], q * PART_K, s, ops)
-    for j in range_constexpr(TASK_GROUPS):
-        fx.ptr_store(accs[j], red + (wave * 64 + lane) * 4)
-        gpu.barrier()
-        if tid < ROWS * s:
-            r, t = tid % ROWS, tid // ROWS
-            row = (g + j) * ROWS + r
-            c["put"](c["fpart"], (t * QKV_ROWS + row) * PARTS + q, row_sum(red, r, t))
-        gpu.barrier()
+    for tm in range_constexpr(len(accs)):
+        t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
+        for j in range_constexpr(TASK_GROUPS):
+            fx.ptr_store(accs[tm][j], red + (wave * 64 + lane) * 4)
+            gpu.barrier()
+            if tid < ROWS * t_cnt:
+                r, ti = tid % ROWS, tid // ROWS
+                t = tm * L.TILE_M + ti
+                row = (g + j) * ROWS + r
+                c["put"](c["fpart"], (t * qr + row) * PARTS + q, row_sum(red, r, ti))
+            gpu.barrier()
 
 
 @traced
 def stage_head(c, h):
-    """Head task h (q heads, then k, then v) over every token."""
-    s, lane, wave = c["S"], c["lane"], c["wave"]
+    """Head task h (q heads, then k heads, then v heads) over every token."""
+    s, lane, wave, tp = c["S"], c["lane"], c["wave"], c["tp"]
     a = c["args"]
-    is_q, is_k = h < QH, h == QH
+    qh, kvh, qr = L.qh(tp), L.kvh(tp), qkv_rows(tp)
+    is_q = h < qh
+    is_k = (h >= qh) & (h < qh + kvh)
+    kv_h = is_k.select(h - qh, h - (qh + kvh))
     w = is_q.select(a["q_norm_w"], a["k_norm_w"])
     w0, w1 = (v for v in ld(w, 2 * lane, fx.Float32, 2))
     rope = fx.Int32(a["rope"]) != 0
@@ -135,7 +157,7 @@ def stage_head(c, h):
         t = wave + WAVES * p
         if t < s:
             # the K parts of elements 2 lane, 2 lane + 1, added in part order
-            e0 = (t * QKV_ROWS + h * D + 2 * lane) * PARTS
+            e0 = (t * qr + h * D + 2 * lane) * PARTS
             got = c["poll"]([(c["fpart"], e0 + 2 * i, 2) for i in range(PARTS)])
             parts = [f32_of(got[i // 2][i % 2]) for i in range(2 * PARTS)]
             x0, x1 = parts[0], parts[PARTS]
@@ -153,24 +175,31 @@ def stage_head(c, h):
             y0, y1 = (is_q | is_k).select(y0, x0), (is_q | is_k).select(y1, x1)
             pair = bf16_pair(y0, y1).bitcast(fx.Int32)
             if is_q:
-                st(a["q_out"], ((t * QH + h) * D + 2 * lane) // 2, pair)
+                st(a["q_out"], ((t * qh + h) * D + 2 * lane) // 2, pair)
             if is_k:
-                st(a["k_out"], (t * D + 2 * lane) // 2, pair)
+                st(a["k_out"], ((t * kvh + kv_h) * D + 2 * lane) // 2, pair)
             if ~(is_q | is_k):
-                st(a["v_out"], (t * D + 2 * lane) // 2, pair)
+                st(a["v_out"], ((t * kvh + kv_h) * D + 2 * lane) // 2, pair)
             if ~is_q:
-                _kv_insert(a, t, is_k, lane, pair, bf16_round(y0), bf16_round(y1))
+                _kv_insert(c, a, t, is_k, kv_h, lane, pair, bf16_round(y0), bf16_round(y1))
 
 
 @traced
-def _kv_insert(a, t, is_k, lane, pair, y0, y1):
+def _kv_insert(c, a, t, is_k, kv_h, lane, pair, y0, y1):
     """k or v of token t into the next layer's paged cache (`kv`: 0 none, 1
-    bf16, 2 fp8 per-tensor scale), as `reshape_and_cache_flash`: one KV head,
-    `[blocks, 1, block_size, 2 D]`, so slot s holds k at s 2 D, v after it;
-    padding slots are negative."""
+    bf16, 2 fp8 per-tensor scale), as `reshape_and_cache_flash`: `[blocks,
+    kvh, block_size, 2 D]`; padding slots are negative."""
     kv = fx.Int32(a["kv"])
+    kvh = L.kvh(c["tp"])
+    bs = c["kv_bs"]
     slot = ld(a["slot_mapping"], 2 * t, fx.Int32)
-    e = slot * (2 * D) + is_k.select(fx.Int32(0), fx.Int32(D)) + 2 * lane
+    if const_expr(kvh == 1):
+        slot_idx = slot
+    else:
+        blk = slot // bs
+        off = slot % bs
+        slot_idx = (blk * kvh + kv_h) * bs + off
+    e = slot_idx * (2 * D) + is_k.select(fx.Int32(0), fx.Int32(D)) + 2 * lane
     if (kv == 1) & (slot >= 0):
         st(a["kv_cache"], e // 2, pair)
     inv = fx.Float32(1.0) / ld(is_k.select(a["k_scale"], a["v_scale"]), 0, fx.Float32)

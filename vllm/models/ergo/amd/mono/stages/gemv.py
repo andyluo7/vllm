@@ -161,3 +161,37 @@ def mfmas_global(lane, wave, x, ldk, k0, k, s, ops):
                 ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
             )
     return acc
+
+
+def mfmas_global_tiles(lane, wave, x, ldk, k0, k, s, ops):
+    """`mfmas_global` for `nt = (s + 15) // 16` 16-token tiles, reusing the
+    weight operands `ops` across every tile."""
+    nt = (s + ROWS - 1) // ROWS
+    if nt == 1:
+        return [mfmas_global(lane, wave, x, ldk, k0, k, s, ops)]
+    per, n = chunks(k)
+    g = lane // ROWS
+    r_x = rsrc(x)
+    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)]
+    for i in range_constexpr(per):
+        live = wave + WAVES * i < n
+        kk = fx.min(wave + WAVES * i, n - 1) * KCH + g * 8
+        for q in range_constexpr(4):
+            w_bf = ops[i][q].bitcast(fx.BFloat16)
+            for tm in range_constexpr(nt):
+                t = fx.min(tm * ROWS + lane % ROWS, s - 1)
+                xb = fx.Vector(
+                    bo.buffer_load(
+                        r_x,
+                        (t * ldk + k0 + kk + 32 * q) // 2,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+                if const_live(per, n):
+                    xb = fx.Vector.from_elements(
+                        [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
+                    )
+                accs[tm] = mfma_bf16(w_bf, xb.bitcast(fx.BFloat16), accs[tm])
+    return accs

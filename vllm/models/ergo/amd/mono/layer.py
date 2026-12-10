@@ -54,7 +54,7 @@ from vllm.models.ergo.amd.mono.stages import route as R
 from vllm.models.ergo.amd.mono.stages import shared as SH
 
 SOURCES = kernel_sources(__name__)
-H, S_MAX, TP = L.HIDDEN, L.MAX_TOKENS, L.TP
+H, S_MAX = L.HIDDEN, L.MAX_TOKENS
 NRED = L.NRED
 TAG_SLOTS = 256
 FLAGS_OFF = 0  # the guard's peer flags, the peer buffer's first bytes
@@ -67,6 +67,8 @@ _STREAM = fx.Stream(None)
 
 class LayerBuild(msgspec.Struct, frozen=True):
     tokens: int
+    tp: int = L.TP
+    kv_block_size: int = 16
     eps: float = 1e-12
     # tests: the last stage the launch runs (`STAGES`)
     upto: str = "all"
@@ -133,12 +135,16 @@ def step_tag(epoch, slot):
     return (e % (1 << 22)) * TAG_SLOTS + slot + 1
 
 
-def scratch_layout(s: int) -> dict:
+def scratch_layout(s: int, tp: int = L.TP) -> dict:
     """The mailbox regions (tagged pairs), then the plain buffers, 16 B
     aligned: RES1 (fp32 [S, H]), XBUF (bf16 [S, H]), XQ (e4m3 [S, H]), XQS
     (e8m0 [S, H / 32]), HS (bf16 [S, SI]), INTER (e4m3 [S TOPK, I]) and
     INTERS (an e8m0 a word, [S TOPK, I / 32])."""
     picks = s * L.TOPK
+    local = L.local(tp)
+    si = L.si(tp)
+    up_groups = SH.up_groups(tp)
+    qr = F.qkv_rows(tp)
     lay = pair_layout(
         {
             "stat1": NRED * s * B.STAT_SLOTS,
@@ -146,12 +152,12 @@ def scratch_layout(s: int) -> dict:
             "xqf": NRED,
             "rpart": R.R_TASKS * s * L.ROWS,
             "rlog": s * L.EXPERTS,
-            "spart": SH.UP_GROUPS * s * L.ROWS,
-            "hsf": SH.UP_GROUPS,
-            "ugf": L.LOCAL * E.UG_GROUPS,
+            "spart": up_groups * s * L.ROWS,
+            "hsf": up_groups,
+            "ugf": local * E.UG_GROUPS,
             "ssqe": picks * BLOCKS,
             "rstd": picks,
-            "fpart": s * F.QKV_ROWS * F.PARTS,
+            "fpart": s * qr * F.PARTS,
             "outf": NRED,
         }.items()
     )
@@ -160,7 +166,7 @@ def scratch_layout(s: int) -> dict:
         ("xbuf", s * H * 2),
         ("xq", s * H),
         ("xqs", s * H // 32),
-        ("hs", s * L.SI * 2),
+        ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
         ("tl", BLOCKS * TL_POINTS * 8),
@@ -183,23 +189,23 @@ def scratch_bytes(layout: dict) -> int:
 PEER_REGIONS = ("ar1", "ar2", "ar3")
 
 
-def peer_layout():
+def peer_layout(tp: int = L.TP):
     """One parity's peer regions at the widest width: every rank's wo, shared
     and routed partials, `[src rank][token][hidden]` bf16 pairs."""
     return pair_layout(
-        {name: TP * S_MAX * H // 2 for name in PEER_REGIONS}.items(),
+        {name: tp * S_MAX * H // 2 for name in PEER_REGIONS}.items(),
         start=guard.FLAG_BYTES,
     )
 
 
-def _half_bytes():
-    lay = peer_layout()
+def _half_bytes(tp: int = L.TP):
+    lay = peer_layout(tp)
     return scratch_bytes(lay) - guard.FLAG_BYTES
 
 
-def peer_buffer_bytes() -> int:
+def peer_buffer_bytes(tp: int = L.TP) -> int:
     """A rank's peer buffer: the guard flags, then both parities' regions."""
-    return guard.FLAG_BYTES + 2 * _half_bytes()
+    return guard.FLAG_BYTES + 2 * _half_bytes(tp)
 
 
 def arm_peer_regions(peer) -> None:
@@ -210,13 +216,13 @@ def arm_peer_regions(peer) -> None:
     peer.bytes[guard.FLAG_BYTES :].fill_(255)
 
 
-def _peers(peers, own, epoch):
+def _peers(peers, own, epoch, tp: int):
     """This step's parity half of the peer regions: every rank's and this
     rank's own (`<region>_own`)."""
-    play = peer_layout()
-    half = _half_bytes()
+    play = peer_layout(tp)
+    half = _half_bytes(tp)
     par = uniform(ld_i32(epoch, 0)) % 2
-    bases = peer_bases(peers, TP)
+    bases = peer_bases(peers, tp)
     out = {}
     for region in PEER_REGIONS:
         off = play[region][0]
@@ -231,15 +237,18 @@ _BUILT: dict = {}
 def build_layer(key: LayerBuild):
     if key in _BUILT:
         return _BUILT[key]
-    s = key.tokens
+    s, tp = key.tokens, key.tp
+    L.need(tp in L.SUPPORTED_TPS, f"tp {tp} not in {L.SUPPORTED_TPS}")
     L.need(1 <= s <= S_MAX, f"{s} rows: the launch takes 1 .. {S_MAX}")
     L.need(key.upto in STAGES, f"upto {key.upto!r} not in {STAGES}")
-    scr = scratch_layout(s)
+    core_k, local, si = L.core(tp), L.local(tp), L.si(tp)
+    sp = L.s_pad(s)
+    scr = scratch_layout(s, tp)
     upto = STAGES.index(key.upto)
 
     @fx.struct
     class OLds:
-        xl: fx.Array[fx.Int32, s * (L.CORE + gemv.LDS_PAD) // 2, 16]
+        xl: fx.Array[fx.Int32, s * (core_k + gemv.LDS_PAD) // 2 if s <= L.TILE_M else 1, 16]
 
     @fx.struct
     class XqLds:
@@ -247,7 +256,7 @@ def build_layer(key: LayerBuild):
 
     @fx.struct
     class YLds:
-        y: fx.Array[fx.Float32, E.y_lds_floats(), 16]
+        y: fx.Array[fx.Int32, E.y_lds_words(local, sp), 16]
 
     @fx.union
     class StageLds:
@@ -257,19 +266,19 @@ def build_layer(key: LayerBuild):
 
     @fx.struct
     class Smem:
-        red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
+        red: fx.Array[fx.Float32, (2 if s <= L.TILE_M else 1) * WAVES * 64 * 4, 16]
         rs: fx.Array[fx.Float32, 16, 16]
-        route: fx.Array[fx.Int32, S_MAX * 2 * L.TOPK, 16]
-        flag: fx.Array[fx.Int32, L.LOCAL, 16]
-        expert: fx.Array[fx.Int32, L.LOCAL, 16]
-        kof: fx.Array[fx.Int32, L.LOCAL * S_MAX, 16]
+        route: fx.Array[fx.Int32, sp * 2 * L.TOPK, 16]
+        flag: fx.Array[fx.Int32, local, 16]
+        expert: fx.Array[fx.Int32, local, 16]
+        kof: fx.Array[fx.Int32, local * sp, 16]
         scan: fx.Array[fx.Int32, WAVES, 16]
-        ssq: fx.Array[fx.Float32, L.LOCAL * S_MAX, 16]
-        rstd: fx.Array[fx.Float32, S_MAX * L.TOPK, 16]
-        stats: fx.Array[fx.Float32, S_MAX * B.STAT_SLOTS, 16]
+        ssq: fx.Array[fx.Float32, local * sp, 16]
+        rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
+        stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
 
     keyed = key_tuple(key, SOURCES)
-    name = f"ergo_mono_layer_s{s}" + ("" if key.upto == "all" else f"_{key.upto}")
+    name = f"ergo_mono_layer_tp{tp}_s{s}" + ("" if key.upto == "all" else f"_{key.upto}")
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
@@ -331,7 +340,7 @@ def build_layer(key: LayerBuild):
                 own=own,
                 peers=peers,
                 rank=rank,
-                npes=TP,
+                npes=tp,
                 flags_offset=FLAGS_OFF,
                 fault_site=key.fault_site or None,
                 fault_after=key.fault_after,
@@ -340,6 +349,12 @@ def build_layer(key: LayerBuild):
         ):
             c = {
                 "S": s,
+                "s_pad": sp,
+                "tp": tp,
+                "core": core_k,
+                "local": local,
+                "si": si,
+                "kv_bs": key.kv_block_size,
                 "tid": tid,
                 "bid": bid,
                 "lane": tid % 64,
@@ -367,7 +382,7 @@ def build_layer(key: LayerBuild):
                     "kof": lds.kof.ptr,
                     "scan": lds.scan.ptr,
                 },
-                "peer": _peers(peers, own, epoch),
+                "peer": _peers(peers, own, epoch, tp),
                 "args": {
                     "core": core,
                     "residual": residual,
@@ -416,7 +431,7 @@ def build_layer(key: LayerBuild):
                 c["tl"] = timeline_row(scratch, scr["tl"][0], bid)
             stamp(c, 0)
             is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
-            is_u = (bid >= U0) & (bid < U0 + SH.UP_TASKS)
+            is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
             # ---- wo and its all-reduce push (the router's and the shared
             # up's weights in flight first), then the attention boundary
             if is_r:
@@ -460,8 +475,9 @@ def build_layer(key: LayerBuild):
                 if const_expr(upto >= STAGES.index("ug")):
                     E.run_ug(c, nu)
                     stamp(c, 11)
-                    E.wait_ug(c, nu)
-                    stamp(c, 12)
+                    if const_expr(upto == STAGES.index("ug")):
+                        E.wait_ug(c, nu)
+                        stamp(c, 12)
                 if const_expr(upto >= STAGES.index("down")):
                     E.run_down(c, nu)
                     stamp(c, 13)
@@ -481,9 +497,14 @@ def build_layer(key: LayerBuild):
                     if (bid >= F.F0) & (bid < F.N0):
                         fops = F.loads(c, bid - F.F0)
                         F.wait_out(c)
-                        F.stage_gemv(c, bid - F.F0, fops)
+                        if const_expr(F.tasks(tp) > F.GEMV_CTAS):
+                            fops2 = F.loads(c, bid - F.F0 + F.GEMV_CTAS)
+                            F.stage_gemv(c, bid - F.F0, fops)
+                            F.stage_gemv(c, bid - F.F0 + F.GEMV_CTAS, fops2)
+                        else:
+                            F.stage_gemv(c, bid - F.F0, fops)
                         stamp(c, 20)
-                    if (bid >= F.N0) & (bid < F.N0 + F.HEADS):
+                    if (bid >= F.N0) & (bid < F.N0 + F.heads(tp)):
                         F.stage_head(c, bid - F.N0)
                         stamp(c, 21)
 

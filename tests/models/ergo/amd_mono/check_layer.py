@@ -20,7 +20,10 @@ from vllm.models.ergo.amd.mono.common import guard
 from vllm.models.ergo.amd.mono.common.peer import PeerBuffer
 from vllm.models.ergo.amd.mono.common.precompile import compile_only
 
-H, TP, E, TOPK, LOCAL, I, SI = L.HIDDEN, L.TP, L.EXPERTS, L.TOPK, L.LOCAL, L.INTER, L.SI
+TP = int(os.environ.get("WORLD_SIZE", str(L.TP)))
+H, E, TOPK, I = L.HIDDEN, L.EXPERTS, L.TOPK, L.INTER
+CORE, LOCAL, SI = L.core(TP), L.local(TP), L.si(TP)
+QH, KVH, QKV = L.qh(TP), L.kvh(TP), L.qkv_rows(TP)
 EPS = 1e-12
 BF, F32 = torch.bfloat16, torch.float32
 
@@ -88,7 +91,7 @@ def make_weights(hot=0):
     from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
     w = {
-        "w_o": rnd(100 + rank, (H, L.CORE), 0.03, BF),
+        "w_o": rnd(100 + rank, (H, CORE), 0.03, BF),
         "post_attn_w": 1 + rnd(1, (H,), 0.1),
         "attn_bc": torch.sigmoid(rnd(2, (H,))),
         "attn_rc": torch.sigmoid(rnd(3, (H,))),
@@ -124,7 +127,6 @@ def make_weights(hot=0):
     return w
 
 
-QKV = (L.HEADS + 2 * L.KV_HEADS) // TP * L.HEAD_DIM
 MAX_POS = 4096
 
 
@@ -138,11 +140,11 @@ def _cos_sin():
 def front_reference(w, out, positions, rope):
     """q, k, v of the next layer from the launch's own `out`
     (`ops/attention.py`'s qk_norm_rope numerics)."""
-    d, qh = L.HEAD_DIM, L.HEADS // TP
+    d = L.HEAD_DIM
     qkv = (out.float() @ w["w_qkv"].float().t()).to(BF).float()
-    heads = qkv.view(-1, qh + 2, d)
-    qk = heads[:, : qh + 1]
-    wts = torch.stack([w["q_norm_w"]] * qh + [w["k_norm_w"]])
+    heads = qkv.view(-1, QH + 2 * KVH, d)
+    qk = heads[:, : QH + KVH]
+    wts = torch.stack([w["q_norm_w"]] * QH + [w["k_norm_w"]] * KVH)
     n = (qk * torch.rsqrt(qk.square().mean(-1, keepdim=True) + EPS) * wts).to(BF).float()
     if rope:
         cs = w["cos_sin"][positions]
@@ -150,11 +152,15 @@ def front_reference(w, out, positions, rope):
         x0, x1 = n[..., 0::2], n[..., 1::2]
         n = torch.stack([x0 * c - x1 * sn, x1 * c + x0 * sn], -1).flatten(-2)
     n = n.to(BF)
-    return n[:, :qh].reshape(-1, qh * d), n[:, qh], heads[:, qh + 1].to(BF)
+    return (
+        n[:, :QH].reshape(-1, QH * d),
+        n[:, QH : QH + KVH].reshape(-1, KVH * d),
+        heads[:, QH + KVH :].to(BF).reshape(-1, KVH * d),
+    )
 
 
 def make_inputs(s, seed):
-    return {"core": rnd(seed * 1000 + rank, (s, L.CORE), 1.0, BF),
+    return {"core": rnd(seed * 1000 + rank, (s, CORE), 1.0, BF),
             "residual": rnd(seed * 1000 + 99, (s, H), 1.0)}  # fmt: skip
 
 
@@ -240,7 +246,7 @@ def main():
     args = ap.parse_args()
 
     group = dist.new_group(backend="gloo")
-    peer = PeerBuffer(K.peer_buffer_bytes(), group, rank, TP, DEV)
+    peer = PeerBuffer(K.peer_buffer_bytes(TP), group, rank, TP, DEV)
     if not os.environ.get("NOARM"):
         K.arm_peer_regions(peer)
     torch.cuda.synchronize()
@@ -254,11 +260,13 @@ def main():
     w = make_weights(args.hot)
     tensors = {n: w[n] for n in K.ABI if n in w}
     ok_all = True
+    blocks, bs = 64, 16
     for s in args.widths:
         key = K.LayerBuild(
-            tokens=s, upto=args.upto, stop=not args.nostop, timeline=args.timeline
+            tokens=s, tp=TP, kv_block_size=bs, upto=args.upto, stop=not args.nostop,
+            timeline=args.timeline,
         )
-        lay = K.scratch_layout(s)
+        lay = K.scratch_layout(s, TP)
         scratch = torch.zeros(K.scratch_bytes(lay), dtype=torch.uint8, device=DEV)
         compile_only(K.build_layer(key))
         for step in range(args.steps):
@@ -268,12 +276,11 @@ def main():
             tensors["res_out"] = torch.zeros(s, H, dtype=F32, device=DEV)
             g = torch.Generator(device=DEV).manual_seed(s * 31 + step)
             tensors["positions"] = torch.randint(0, MAX_POS, (s,), generator=g, device=DEV)
-            for n_, width in (("q_out", QKV - 2 * L.HEAD_DIM), ("k_out", L.HEAD_DIM),
-                              ("v_out", L.HEAD_DIM)):
+            for n_, width in (("q_out", QH * L.HEAD_DIM), ("k_out", KVH * L.HEAD_DIM),
+                              ("v_out", KVH * L.HEAD_DIM)):
                 tensors[n_] = torch.zeros(s, width, dtype=BF, device=DEV)
-            blocks, bs = 64, 16
             cache_dtype = torch.uint8 if args.kv == 2 else BF
-            tensors["kv_cache"] = torch.zeros(blocks, 1, bs, 2 * L.HEAD_DIM, dtype=cache_dtype,
+            tensors["kv_cache"] = torch.zeros(blocks, KVH, bs, 2 * L.HEAD_DIM, dtype=cache_dtype,
                                               device=DEV)
             slots = torch.randperm(blocks * bs, generator=g, device=DEV)[:s]
             if s > 2:
@@ -295,7 +302,7 @@ def main():
                 words = epoch[: guard.GUARD_WORDS].tolist()
                 print(f"rank {rank} s={s} step={step} guard words {words}", flush=True)
                 ep = int(epoch[0])
-                play, half = K.peer_layout(), K._half_bytes()
+                play, half = K.peer_layout(TP), K._half_bytes(TP)
                 for region in K.PEER_REGIONS:
                     off = play[region][0] + (ep % 2) * half
                     n = TP * s * H // 2
@@ -333,7 +340,7 @@ def main():
             if args.upto == "experts":
                 # sentinel words [src][token][H / 2], still unread (no FFN boundary)
                 ep = int(epoch[0])
-                off = K.peer_layout()["ar3"][0] + (ep % 2) * K._half_bytes()
+                off = K.peer_layout(TP)["ar3"][0] + (ep % 2) * K._half_bytes(TP)
                 n = TP * s * H // 2
                 ar3 = peer.bytes[off : off + 4 * n].view(torch.int32).view(TP, s, H // 2)
                 mine = ar3[rank].contiguous().view(BF).view(s, H)
@@ -357,10 +364,12 @@ def main():
                     msgs += [f"q {cq:.6f} k {ck:.6f} v {cv:.6f}"]
                     ok &= min(cq, ck, cv) > 0.9999
                 if args.front and args.kv:
-                    cache = tensors["kv_cache"].view(-1, 2 * L.HEAD_DIM)
+                    # [blocks, KVH, bs, 2*D] -> [blocks*bs, KVH, 2*D]
+                    cache = tensors["kv_cache"].transpose(1, 2).contiguous().view(-1, KVH, 2 * L.HEAD_DIM)
                     live = tensors["slot_mapping"] >= 0
                     got_kv = cache[tensors["slot_mapping"][live]]
-                    kk, vv = tensors["k_out"][live], tensors["v_out"][live]
+                    kk = tensors["k_out"][live].view(-1, KVH, L.HEAD_DIM)
+                    vv = tensors["v_out"][live].view(-1, KVH, L.HEAD_DIM)
                     if args.kv == 2:
                         f8 = torch.float8_e4m3fn
                         want = torch.cat([(kk.float() / 0.5).to(f8).view(torch.uint8),

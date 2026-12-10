@@ -7,6 +7,7 @@ tensor on the host (the tests) and build an address from traced values in a
 kernel."""
 
 TP = 8
+SUPPORTED_TPS = (4, 8)
 
 # the checkpoint's config (``SHAPE_NAMES``)
 HIDDEN = 8192
@@ -27,19 +28,56 @@ SHAPE_NAMES = (
 )
 SHAPES = (HIDDEN, HEADS, KV_HEADS, HEAD_DIM, EXPERTS, TOPK, INTER, SHARED_INTER)
 
-# derived, one rank's
-CORE = HEADS // TP * HEAD_DIM  # 1024: wo's K a rank holds
-LOCAL = EXPERTS // TP  # 32 routed experts a rank holds (EP, whole experts)
-SI = SHARED_INTER // TP  # 1024: the shared expert's intermediate a rank holds
+
+def core(tp: int = TP) -> int:
+    """wo's K a rank holds (TP4: 2048, TP8: 1024)."""
+    return HEADS // tp * HEAD_DIM
+
+
+def local(tp: int = TP) -> int:
+    """Routed experts a rank holds (EP, whole experts; TP4: 64, TP8: 32)."""
+    return EXPERTS // tp
+
+
+def si(tp: int = TP) -> int:
+    """The shared expert's intermediate a rank holds (TP4: 2048, TP8: 1024)."""
+    return SHARED_INTER // tp
+
+
+def qh(tp: int = TP) -> int:
+    return HEADS // tp
+
+
+def kvh(tp: int = TP) -> int:
+    return KV_HEADS // tp
+
+
+def qkv_rows(tp: int = TP) -> int:
+    return (qh(tp) + 2 * kvh(tp)) * HEAD_DIM
+
+
+# derived, default TP8
+CORE = core(TP)
+LOCAL = local(TP)
+SI = si(TP)
 
 ROWS = 16  # a weight row group
+TILE_M = 16  # an MFMA token tile
 FP4_STEP = 128  # K a scaled MFMA step covers
 COLS = 128  # hidden columns a boundary task owns
 NRED = HIDDEN // COLS  # 64 boundary tasks
 QBLOCK = 32  # an MX block
 
-# rows a launch: one 16-row MFMA token tile
-MAX_TOKENS = 16
+# rows a launch: up to two 16-row MFMA token tiles
+MAX_TOKENS = 32
+
+
+def ntiles(s: int) -> int:
+    return (s + TILE_M - 1) // TILE_M
+
+
+def s_pad(s: int) -> int:
+    return TILE_M * ntiles(s)
 
 
 def need(ok: bool, what: str) -> None:
