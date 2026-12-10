@@ -378,7 +378,45 @@ class ErgoMoE(nn.Module):
         and join events order every later use on the main stream after the
         shared expert, including under CUDA graph capture."""
         stream = aux_stream()
-        if stream is None or x.shape[0] > _SHARED_STREAM_MAX_TOKENS:
+        n = x.shape[0]
+        if n > _SHARED_STREAM_MAX_TOKENS:
+            from ..amd.akr_boundary import (
+                OVERLAP_SHARED_AR_MIN_ROWS,
+                overlap_shared_ar_enabled,
+            )
+
+            if n > OVERLAP_SHARED_AR_MIN_ROWS and overlap_shared_ar_enabled():
+                shared = self._shared_expert(x)
+                from vllm.v1.worker.ubatching import dbo_enabled
+
+                if dbo_enabled():
+                    # Yield on AR(shared) before routed so DBO overlaps it with
+                    # the other microbatch instead of running back-to-back ARs.
+                    shared = tensor_model_parallel_all_reduce(shared)
+                    routed = self._routed_experts(x)
+                    return routed, shared
+                if stream is not None:
+                    from vllm.distributed import get_tp_group
+
+                    forked, joined = self._shared_events
+                    main = torch.cuda.current_stream()
+                    forked.record(main)
+                    with torch.cuda.stream(stream):
+                        forked.wait(stream)
+                        shared.record_stream(stream)
+                        shared_ar = get_tp_group().device_communicator.all_reduce(
+                            shared
+                        )
+                        shared_ar.record_stream(main)
+                        joined.record(stream)
+                    routed = self._routed_experts(x)
+                    joined.wait(main)
+                    return routed, shared_ar
+                shared = tensor_model_parallel_all_reduce(shared)
+                routed = self._routed_experts(x)
+                return routed, shared
+            return self._routed_experts(x), self._shared_expert(x)
+        if stream is None:
             return self._routed_experts(x), self._shared_expert(x)
         forked, joined = self._shared_events
         main = torch.cuda.current_stream()

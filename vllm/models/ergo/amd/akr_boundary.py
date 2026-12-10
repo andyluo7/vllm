@@ -6,6 +6,8 @@ shared partials inside the post-FFN boundary norm, in one amd_kernels launch
 Triton `ergo_residual_norm`. The post-attention boundary, a single partial,
 keeps the all-reduce of `wo`, which the fused kernel does not beat."""
 
+import os
+
 import torch
 
 from vllm.config import ParallelConfig
@@ -17,6 +19,14 @@ from ..nvidia.ops.norm import _residual_norm_impl
 from .akr_routes import MAX_ROWS, ROUTES
 
 _COMMS: dict[int, object] = {}
+# Above CUDA-graph capture sizes (512) and fused-boundary rows (144),
+# ErgoMoE.shared_stream_forward can reduce `shared` ahead of `routed`
+# (overlapped on aux_stream, or yielded under DBO).
+OVERLAP_SHARED_AR_MIN_ROWS = 512
+
+
+def overlap_shared_ar_enabled() -> bool:
+    return os.environ.get("VLLM_ROCM_ERGO_OVERLAP_SHARED_AR", "0") == "1"
 
 
 def fuses(parallel_config: ParallelConfig, hidden: int) -> bool:
@@ -90,7 +100,9 @@ def _ergo_allreduce_residual_norm_impl(
             comm.allreduce_residual_norm(*args)
             return
     branch = tensor_model_parallel_all_reduce(branch)
-    if shared is not None:
+    if shared is not None and not (
+        rows > OVERLAP_SHARED_AR_MIN_ROWS and overlap_shared_ar_enabled()
+    ):
         shared = tensor_model_parallel_all_reduce(shared)
     _residual_norm_impl(
         branch,
