@@ -25,9 +25,10 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 logger = init_logger(__name__)
 
 DEADLINE_S = 20.0
-# Steps of up to 8 rows (one request's verify step at k <= 7): served at c2
-# (14 rows) the launch lost 4.5 % to the stock path, at c1 it won 4 %.
-MAX_ROWS = 8
+# Every width the launch is built for: with the attention front and the KV
+# insert it beats the stock path at 9-16 rows too (AgentX c8: 16 rows +2.6 %
+# throughput / +7.9 % P90 interactivity, 8 rows +1.1 % / +2.1 %).
+MAX_ROWS = 16
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
