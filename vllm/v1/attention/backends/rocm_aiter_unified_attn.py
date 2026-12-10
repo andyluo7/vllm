@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -51,9 +52,11 @@ def _kv_connector_enabled() -> bool:
 
 # From this many query tokens, a sequence's prefill chunk over full
 # (unwindowed) FP8 attention runs faster through AITER's FP8 flash attention on
-# a gathered contiguous K/V copy: 1.23-1.26x at 16K-32K tokens over 32K-384K
-# keys on MI350X, gather included, vs 0.87x at 8K.
-_LONG_PREFILL_QUERY_LEN = 12288
+# a gathered contiguous K/V copy: 1.23-1.26x at 16K-32K on TP8 (1 KV head),
+# and 1.34-1.38x from 8K on TP4 (2 KV heads, incl. DBO 8K microbatches).
+_LONG_PREFILL_QUERY_LEN = int(
+    os.environ.get("VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN", "12288")
+)
 
 
 @dataclass
@@ -77,10 +80,16 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     ) -> RocmAiterUnifiedAttentionMetadata:
         base = super().build(common_prefix_len, common_attn_metadata, fast_build)
         metadata = RocmAiterUnifiedAttentionMetadata(**vars(base))
-        if base.max_query_len >= _LONG_PREFILL_QUERY_LEN:
+        long_q_len = _LONG_PREFILL_QUERY_LEN
+        if (
+            "VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN" not in os.environ
+            and self.kv_cache_spec.num_kv_heads >= 2
+        ):
+            long_q_len = 6144
+        if base.max_query_len >= long_q_len:
             num_reqs = common_attn_metadata.num_reqs
             starts = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
-            long = (starts.diff() >= _LONG_PREFILL_QUERY_LEN).tolist()
+            long = (starts.diff() >= long_q_len).tolist()
             first = num_reqs
             while first > 0 and long[first - 1]:
                 first -= 1
