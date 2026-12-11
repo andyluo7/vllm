@@ -390,11 +390,28 @@ class ErgoMoE(nn.Module):
                 from vllm.v1.worker.ubatching import dbo_enabled
 
                 if dbo_enabled():
-                    # Yield on AR(shared) before routed so DBO overlaps it with
-                    # the other microbatch instead of running back-to-back ARs.
-                    shared = tensor_model_parallel_all_reduce(shared)
+                    # Launch AR(shared) on DBO's comm_stream WITHOUT yielding
+                    # to the other microbatch: all ranks enqueue AR1(A), AR1(B),
+                    # AR2(A), AR2(B), AR3(A), AR3(B) in deterministic FIFO order
+                    # on comm_stream while SHARED + ROUTED (~3.6ms) hides both
+                    # AR1/AR3 and AR2 (~1.84ms each) with no exposed bubble.
+                    from vllm.distributed import get_tp_group
+                    from vllm.v1.worker.ubatching import (
+                        dbo_switch_to_comm_sync,
+                        dbo_switch_to_compute,
+                    )
+
+                    compute_stream = torch.cuda.current_stream()
+                    dbo_switch_to_comm_sync()
+                    comm_stream = torch.cuda.current_stream()
+                    shared.record_stream(comm_stream)
+                    shared_ar = get_tp_group().device_communicator.all_reduce(
+                        shared
+                    )
+                    shared_ar.record_stream(compute_stream)
+                    dbo_switch_to_compute()
                     routed = self._routed_experts(x)
-                    return routed, shared
+                    return routed, shared_ar
                 if stream is not None:
                     from vllm.distributed import get_tp_group
 
