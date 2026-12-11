@@ -128,6 +128,21 @@ def stage_gemv(c, task, ops):
     qr = qkv_rows(c["tp"])
     g, q = _task(task)
     accs = _mfmas(lane, wave, c["args"]["out"], q * PART_K, s, ops)
+    red_stride = WAVES * 64 * 4
+    if const_expr(s <= L.TILE_M):
+        fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
+        fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
+        gpu.barrier()
+        half_thr = ROWS * s
+        if tid < 2 * half_thr:
+            j = tid // half_thr
+            rem = tid % half_thr
+            r, ti = rem % ROWS, rem // ROWS
+            row = (g + j) * ROWS + r
+            val = row_sum(red + j * red_stride, r, ti)
+            c["put"](c["fpart"], (ti * qr + row) * PARTS + q, val)
+        gpu.barrier()
+        return
     for tm in range_constexpr(len(accs)):
         t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
         for j in range_constexpr(TASK_GROUPS):

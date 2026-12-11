@@ -18,8 +18,7 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import gpu, range_constexpr
-from flydsl.expr.typing import T
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
@@ -32,6 +31,7 @@ from vllm.models.ergo.amd.mono.ops import (
     bf16_round,
     hw_rsq,
     ld,
+    mfma_bf16,
     rsrc,
     traced,
     wave_sum,
@@ -150,10 +150,13 @@ def o_issue(c):
 
 @traced
 def run_oproj(c, issued):
-    """This CTA's wo tasks on the core rows (`o_issue`'s loads)."""
-    s, tid, core_k = c["S"], c["tid"], c["core"]
+    """This CTA's wo tasks on the core rows (`o_issue`'s loads); fused on one
+    LDS read and dual `red` buffer at s <= 16."""
+    s, tid, bid, lane, wave, red, core_k = (
+        c["S"], c["tid"], c["bid"], c["lane"], c["wave"], c["red"], c["core"]
+    )
     core, oops = issued
-    if fx.const_expr(s <= L.TILE_M):
+    if const_expr(s <= L.TILE_M):
         words = s * core_k // 8
         xrow = core_k + gemv.LDS_PAD
         for i in range_constexpr(len(core)):
@@ -163,8 +166,47 @@ def run_oproj(c, issued):
                     core[i], c["xl"] + (e // (core_k // 8) * xrow + e % (core_k // 8) * 8) // 2
                 )
         gpu.barrier()
+        per, n = gemv.chunks(core_k)
+        g = lane // L.ROWS
+        t = fx.min(lane % L.ROWS, s - 1)
+        acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+        acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+        for i in range_constexpr(per):
+            ch = wave + WAVES * i
+            live = ch < n
+            kk = fx.min(ch, n - 1) * gemv.KCH + g * 8
+            for q in range_constexpr(4):
+                xb = fx.Vector(
+                    fx.ptr_load(
+                        c["xl"] + (t * xrow + kk + 32 * q) // 2,
+                        result_type=fx.Vector.make_type(4, fx.Int32),
+                    )
+                )
+                if const_expr(gemv.const_live(per, n)):
+                    xb = fx.Vector.from_elements(
+                        [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
+                    )
+                xbf = xb.bitcast(fx.BFloat16)
+                acc0 = mfma_bf16(oops[0][i][q].bitcast(fx.BFloat16), xbf, acc0)
+                acc1 = mfma_bf16(oops[1][i][q].bitcast(fx.BFloat16), xbf, acc1)
+        red_stride = WAVES * 64 * 4
+        fx.ptr_store(acc0, red + (wave * 64 + lane) * 4)
+        fx.ptr_store(acc1, red + (red_stride + (wave * 64 + lane) * 4))
+        gpu.barrier()
+        half_thr = s * (L.ROWS // 2)
+        if tid < 2 * half_thr:
+            j = tid // half_thr
+            rem = tid % half_thr
+            i, rp = rem // (L.ROWS // 2), rem % (L.ROWS // 2)
+            rg = bid + 256 * j
+            rptr = red + j * red_stride
+            v0 = bf16_round(row_sum(rptr, 2 * rp, i))
+            v1 = bf16_round(row_sum(rptr, 2 * rp + 1, i))
+            AR.push(c, "ar1", i, rg * L.ROWS + 2 * rp, [v0, v1])
+        gpu.barrier()
+        return
     for j in range_constexpr(len(oops)):
-        stage_o(c, c["bid"] + 256 * j, oops[j])
+        stage_o(c, bid + 256 * j, oops[j])
 
 
 # ---------------------------------------------------------------- row sums

@@ -7,11 +7,12 @@ all-reduce (`boundary.stage_ffn_boundary`)."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import row_sum
-from vllm.models.ergo.amd.mono.ops import CM_DEV, bf16_pair, bf16_round, rsrc, traced
+from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.ops import CM_DEV, bf16_pair, bf16_round, mfma_bf16, rsrc, traced
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import gemv
 
@@ -119,6 +120,66 @@ def wait_hs(c):
     if c["tid"] < up_groups(c["tp"]):
         c["poll"]([(c["hsf"], c["tid"], 1)])
     gpu.barrier()
+
+
+@traced
+def stage_down_pair(c, rg0, rg1, dops):
+    """Both shared-down row groups (rg0, rg1) on ONE read of HS -> bf16
+    partials -> every rank's AR2 (dual red buffer at s <= 16)."""
+    s, tid, lane, wave, red, si = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["si"]
+    nt = L.ntiles(s)
+    per, n = gemv.chunks(si)
+    g = lane // ROWS
+    r_x = rsrc(c["hs"])
+    accs = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)] for _ in range(nt)]
+    for i in range_constexpr(per):
+        kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
+        for q in range_constexpr(4):
+            w0 = dops[0][i][q].bitcast(fx.BFloat16)
+            w1 = dops[1][i][q].bitcast(fx.BFloat16)
+            for tm in range_constexpr(nt):
+                t = fx.min(tm * L.TILE_M + lane % ROWS, s - 1)
+                xb = fx.Vector(
+                    bo.buffer_load(
+                        r_x, (t * si + kk + 32 * q) // 2, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                    )
+                )
+                if const_expr(gemv.const_live(per, n)):
+                    live = wave + WAVES * i < n
+                    xb = fx.Vector.from_elements(
+                        [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
+                    )
+                xbf = xb.bitcast(fx.BFloat16)
+                accs[tm][0] = mfma_bf16(w0, xbf, accs[tm][0])
+                accs[tm][1] = mfma_bf16(w1, xbf, accs[tm][1])
+    red_stride = WAVES * 64 * 4
+    if const_expr(s <= L.TILE_M):
+        fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
+        fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
+        gpu.barrier()
+        half_thr = s * (ROWS // 2)
+        if tid < 2 * half_thr:
+            j = tid // half_thr
+            rem = tid % half_thr
+            i, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+            rgd = (j == 0).select(rg0, rg1)
+            rptr = red + j * red_stride
+            v0 = bf16_round(row_sum(rptr, 2 * rp, i))
+            v1 = bf16_round(row_sum(rptr, 2 * rp + 1, i))
+            AR.push(c, "ar2", i, rgd * ROWS + 2 * rp, [v0, v1])
+        gpu.barrier()
+        return
+    for tm in range_constexpr(nt):
+        t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
+        for j, rgd in ((0, rg0), (1, rg1)):
+            fx.ptr_store(accs[tm][j], red + (wave * 64 + lane) * 4)
+            gpu.barrier()
+            if tid < t_cnt * (ROWS // 2):
+                i, rp = tid // (ROWS // 2), tid % (ROWS // 2)
+                v0 = bf16_round(row_sum(red, 2 * rp, i))
+                v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
+                AR.push(c, "ar2", tm * L.TILE_M + i, rgd * ROWS + 2 * rp, [v0, v1])
+            gpu.barrier()
 
 
 @traced

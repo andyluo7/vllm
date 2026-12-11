@@ -460,18 +460,15 @@ def build_layer(key: LayerBuild):
                 B.stage_attn_boundary(c, bid)
                 stamp(c, 4)
             if const_expr(upto >= STAGES.index("route")):
-                # ---- the shared down (its weights in flight under the route),
-                # the route and the routed experts
-                dops = [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)]
+                # ---- the route and routed experts start immediately without
+                # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
+                # shared_up); shared_down runs after run_down / stage_enorm so
+                # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
                 B.wait_x(c)
                 stamp(c, 7)
                 R.local_route(c)
                 nu = R.load_union(c)
                 stamp(c, 8)
-                SH.wait_hs(c)
-                for j in range_constexpr(2):
-                    SH.stage_down(c, bid + BLOCKS * j, dops[j])
-                stamp(c, 9)
                 if const_expr(upto >= STAGES.index("ug")):
                     E.run_ug(c, nu)
                     stamp(c, 11)
@@ -482,8 +479,12 @@ def build_layer(key: LayerBuild):
                     E.run_down(c, nu)
                     stamp(c, 13)
                 if const_expr(upto >= STAGES.index("experts")):
+                    dops = [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)]
                     E.stage_enorm(c)
                     stamp(c, 14)
+                    SH.wait_hs(c)
+                    SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
+                    stamp(c, 9)
                     E.stage_combine(c)
                     stamp(c, 15)
             if const_expr(upto >= STAGES.index("all")):

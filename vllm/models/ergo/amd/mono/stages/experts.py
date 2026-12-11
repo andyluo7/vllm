@@ -192,10 +192,10 @@ def ug_task(c, task, ops):
             for tm in range_constexpr(nt):
                 t = fx.min(tm * TILE_M + lane % 16, s - 1)
                 at = (t * H + st * 128 + 16 * gg) // 4
-                lo = _ld4(r_x, at, CM_DEV)
-                hi = _ld4(r_x, at + 16, CM_DEV)
+                lo = _ld4(r_x, at, 0)
+                hi = _ld4(r_x, at + 16, 0)
                 xb = fx.Vector.from_elements([lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32)
-                sb = _code(_ld1(r_xs, t * (H // 128) + st, CM_DEV), gg)
+                sb = _code(_ld1(r_xs, t * (H // 128) + st, 0), gg)
                 accs[tm] = mfma_a4b8(tiles[i], xb, accs[tm], sa, sb)
     # thread: token tid / 32, column tid % 32 (row group h = column / 16)
     ti = tid // 32
@@ -240,7 +240,7 @@ def run_ug(c, nu):
     into LDS)."""
     total = nu * UG_GROUPS
     last = total - 1
-    task = BLOCKS - 1 - c["bid"]
+    task = c["bid"]
     ops = ug_loads(c, fx.max(fx.min(task, last), 0))
     if const_expr(c["S"] <= TILE_M):
         xq_to_lds(c)
@@ -468,16 +468,18 @@ def stage_combine(c):
             r = c["poll"]([(c["rstd"], tid, 1)])[0][0]
             fx.ptr_store(r.bitcast(fx.Float32), c["rstd_lds"] + tid)
     gpu.barrier()
-    for part in range_constexpr(2):
+    half_thr = (ROWS // 2) * s
+    if tid < 2 * half_thr:
+        part = tid // half_thr
+        rem = tid % half_thr
+        t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
         rgd = bid + BLOCKS * part
-        if tid < (ROWS // 2) * s:
-            t, rp = tid // (ROWS // 2), tid % (ROWS // 2)
-            acc = [fx.Float32(0.0), fx.Float32(0.0)]
-            for k in range_constexpr(TOPK):
-                le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
-                loc = (le >= 0) & (le < local)
-                lec = fx.min(fx.max(le, 0), local - 1)
-                u = fx.ptr_load(rt["flag"] + lec)
+        acc = [fx.Float32(0.0), fx.Float32(0.0)]
+        for k in range_constexpr(TOPK):
+            le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
+            loc = (le >= 0) & (le < local)
+            if loc:
+                u = fx.ptr_load(rt["flag"] + le)
                 r = fx.ptr_load(c["rstd_lds"] + (t * TOPK + k))
                 wt = pick_weight(c, t, k)
                 yw = fx.ptr_load(
@@ -488,12 +490,11 @@ def stage_combine(c):
                     row = 2 * rp + d
                     sc = fx.Float32(
                         bo.buffer_load(
-                            rsrc(a["enorm"], local * H * 4), lec * H + rgd * ROWS + row, vec_width=1, dtype=T.f32
+                            rsrc(a["enorm"], local * H * 4), le * H + rgd * ROWS + row, vec_width=1, dtype=T.f32
                         )
                     )
-                    term = bf16_round(ys[d] * r * sc) * wt
-                    acc[d] = loc.select(acc[d] + term, acc[d])
-            v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
-            AR.push(c, "ar3", t, rgd * ROWS + 2 * rp, [v0, v1])
+                    acc[d] = acc[d] + bf16_round(ys[d] * r * sc) * wt
+        v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
+        AR.push(c, "ar3", t, rgd * ROWS + 2 * rp, [v0, v1])
     gpu.barrier()
 
