@@ -51,11 +51,10 @@ def _kv_connector_enabled() -> bool:
 
 
 # From this many query tokens, a sequence's prefill chunk over full
-# (unwindowed) FP8 attention runs faster through AITER's FP8 flash attention on
-# a gathered contiguous K/V copy: 1.23-1.26x at 16K-32K on TP8 (1 KV head),
-# and 1.34-1.38x from 8K on TP4 (2 KV heads, incl. DBO 8K microbatches).
+# (unwindowed) FP8 attention runs faster through AITER's flash attention on
+# a gathered contiguous K/V copy (both FP8-Q and BF16-Q paths cross over ~8K).
 _LONG_PREFILL_QUERY_LEN = int(
-    os.environ.get("VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN", "12288")
+    os.environ.get("VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN", "8192")
 )
 
 
@@ -250,8 +249,15 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         from vllm.platforms.rocm import on_gfx11
 
         self.unified_attention = unified_attention
-        # RDNA3 has no low precision MMA, preserve query precision
-        self.supports_quant_query_input = not on_gfx11()
+        # RDNA3 has no low precision MMA, preserve query precision; also honor
+        # disable_flashinfer_q_quantization / VLLM_ROCM_DISABLE_Q_QUANTIZATION
+        # for models whose precision policy forbids FP8 query quantization.
+        vllm_config = get_current_vllm_config_or_none()
+        disable_q_quant = (
+            vllm_config is not None
+            and vllm_config.attention_config.disable_flashinfer_q_quantization
+        ) or os.environ.get("VLLM_ROCM_DISABLE_Q_QUANTIZATION", "0") == "1"
+        self.supports_quant_query_input = (not on_gfx11()) and (not disable_q_quant)
 
         # Layout flag: must mirror get_kv_cache_shape, which is attn_type
         # agnostic because the allocation is shared across layers.
@@ -334,10 +340,10 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
     def _long_prefill_flash_attention(
         self, query: torch.Tensor, key_cache: torch.Tensor
     ) -> bool:
-        """Whether a long prefill chunk can take FP8 flash attention: full
-        attention on FP8 query and cache, nothing the flash kernel lacks."""
+        """Whether a long prefill chunk can take AITER flash attention over a
+        gathered contiguous K/V copy (FP8 Q+KV or BF16 Q + dequantized FP8 KV)."""
         return (
-            query.dtype == self.fp8_dtype
+            query.dtype in (self.fp8_dtype, torch.bfloat16)
             and key_cache.dtype == self.fp8_dtype
             and self.sliding_window == (-1, -1)
             and self.sinks is None
@@ -356,7 +362,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         attn_metadata: RocmAiterUnifiedAttentionMetadata,
     ) -> None:
         """Unified attention for the sequences before the long prefill chunks,
-        and AITER's FP8 flash attention for each long chunk over a gathered
+        and AITER's flash attention for each long chunk over a gathered
         contiguous copy of its sequence's K/V."""
         starts = attn_metadata.long_prefill_starts
         assert starts is not None
@@ -375,8 +381,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 attn_metadata.max_seq_len,
                 attn_metadata.block_table[:first],
             )
-        from aiter import flash_attn_varlen_fp8_pertensor_func
+        from aiter import flash_attn_varlen_fp8_pertensor_func, flash_attn_varlen_func
 
+        use_fp8_q = query.dtype == self.fp8_dtype
         block_size = key_cache.shape[1]
         num_blocks = (attn_metadata.max_seq_len + block_size - 1) // block_size
         for req, (start, end) in enumerate(zip(starts, starts[1:]), first):
@@ -388,8 +395,8 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             cu_seqlens_q = torch.tensor(
                 [0, end - start], dtype=torch.int32, device=query.device
             )
-            output[start:end].copy_(
-                flash_attn_varlen_fp8_pertensor_func(
+            if use_fp8_q:
+                out_chunk = flash_attn_varlen_fp8_pertensor_func(
                     query[start:end],
                     keys,
                     values,
@@ -403,7 +410,25 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                     causal=True,
                     softmax_scale=self.scale,
                 )
-            )
+            else:
+                k_bf16 = keys.to(torch.bfloat16)
+                v_bf16 = values.to(torch.bfloat16)
+                if layer._k_scale is not None:
+                    k_bf16.mul_(layer._k_scale.to(torch.bfloat16))
+                if layer._v_scale is not None:
+                    v_bf16.mul_(layer._v_scale.to(torch.bfloat16))
+                out_chunk = flash_attn_varlen_func(
+                    query[start:end],
+                    k_bf16,
+                    v_bf16,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    end - start,
+                    attn_metadata.max_seq_len,
+                    causal=True,
+                    softmax_scale=self.scale,
+                )
+            output[start:end].copy_(out_chunk)
 
     def forward(
         self,

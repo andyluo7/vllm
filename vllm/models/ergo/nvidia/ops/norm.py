@@ -10,6 +10,53 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 
 @triton.jit
+def _relu2_inplace_kernel(
+    x_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+    x = tl.maximum(x, 0.0)
+    x = x * x
+    tl.store(x_ptr + offs, x.to(x_ptr.dtype.element_ty), mask=mask)
+
+
+def _relu2_inplace_impl(x: torch.Tensor) -> None:
+    n = x.numel()
+    if n == 0:
+        return
+    assert x.is_contiguous()
+    block = 2048
+    _relu2_inplace_kernel[(triton.cdiv(n, block),)](
+        x,
+        n,
+        BLOCK=block,
+        num_warps=4,
+    )
+
+
+def _relu2_inplace_fake(x: torch.Tensor) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="ergo_relu2_inplace",
+    op_func=_relu2_inplace_impl,
+    mutates_args=["x"],
+    fake_impl=_relu2_inplace_fake,
+)
+
+
+def relu2_inplace(x: torch.Tensor) -> torch.Tensor:
+    """In-place ReLU^2 matching `x.relu_().square_()` in one kernel launch."""
+    torch.ops.vllm.ergo_relu2_inplace(x)
+    return x
+
+
+@triton.jit
 def _residual_norm_kernel(
     branch_ptr,
     shared_ptr,
@@ -25,33 +72,58 @@ def _residual_norm_kernel(
     eps,
     HAS_SHARED: tl.constexpr,
     BLOCK: tl.constexpr,
+    EVEN_HIDDEN: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
-    mask = cols < hidden_size
-    offs = row * hidden_size + cols
-    branch = tl.load(branch_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    if HAS_SHARED:
-        shared = tl.load(shared_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        shared_scale = tl.load(shared_scale_ptr + cols, mask=mask, other=0.0)
-        rms = tl.sqrt(tl.sum(shared * shared, axis=0) / hidden_size + eps)
-        shared = (shared / rms * shared_scale).to(tl.bfloat16).to(tl.float32)
-        branch = (branch + shared).to(tl.bfloat16).to(tl.float32)
-    post_weight = tl.load(post_weight_ptr + cols, mask=mask, other=0.0)
-    rstd = tl.rsqrt(tl.sum(branch * branch, axis=0) / hidden_size + eps)
-    branch = branch * rstd * post_weight
-    residual = tl.load(residual_ptr + offs, mask=mask, other=0.0)
-    branch_coef = tl.load(branch_coef_ptr + cols, mask=mask, other=0.0)
-    residual_coef = tl.load(residual_coef_ptr + cols, mask=mask, other=0.0)
-    residual = branch_coef * branch + residual_coef * residual
-    tl.store(residual_out_ptr + offs, residual, mask=mask)
-    next_weight = tl.load(next_weight_ptr + cols, mask=mask, other=0.0)
-    rstd = tl.rsqrt(tl.sum(residual * residual, axis=0) / hidden_size + eps)
-    tl.store(
-        next_input_ptr + offs,
-        (residual * rstd * next_weight).to(next_input_ptr.dtype.element_ty),
-        mask=mask,
-    )
+    if EVEN_HIDDEN:
+        offs = row * BLOCK + cols
+        branch = tl.load(branch_ptr + offs).to(tl.float32)
+        if HAS_SHARED:
+            shared = tl.load(shared_ptr + offs).to(tl.float32)
+            shared_scale = tl.load(shared_scale_ptr + cols)
+            rms = tl.sqrt(tl.sum(shared * shared, axis=0) / BLOCK + eps)
+            shared = (shared / rms * shared_scale).to(tl.bfloat16).to(tl.float32)
+            branch = (branch + shared).to(tl.bfloat16).to(tl.float32)
+        post_weight = tl.load(post_weight_ptr + cols)
+        rstd = tl.rsqrt(tl.sum(branch * branch, axis=0) / BLOCK + eps)
+        branch = branch * rstd * post_weight
+        residual = tl.load(residual_ptr + offs)
+        branch_coef = tl.load(branch_coef_ptr + cols)
+        residual_coef = tl.load(residual_coef_ptr + cols)
+        residual = branch_coef * branch + residual_coef * residual
+        tl.store(residual_out_ptr + offs, residual)
+        next_weight = tl.load(next_weight_ptr + cols)
+        rstd = tl.rsqrt(tl.sum(residual * residual, axis=0) / BLOCK + eps)
+        tl.store(
+            next_input_ptr + offs,
+            (residual * rstd * next_weight).to(next_input_ptr.dtype.element_ty),
+        )
+    else:
+        mask = cols < hidden_size
+        offs = row * hidden_size + cols
+        branch = tl.load(branch_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SHARED:
+            shared = tl.load(shared_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            shared_scale = tl.load(shared_scale_ptr + cols, mask=mask, other=0.0)
+            rms = tl.sqrt(tl.sum(shared * shared, axis=0) / hidden_size + eps)
+            shared = (shared / rms * shared_scale).to(tl.bfloat16).to(tl.float32)
+            branch = (branch + shared).to(tl.bfloat16).to(tl.float32)
+        post_weight = tl.load(post_weight_ptr + cols, mask=mask, other=0.0)
+        rstd = tl.rsqrt(tl.sum(branch * branch, axis=0) / hidden_size + eps)
+        branch = branch * rstd * post_weight
+        residual = tl.load(residual_ptr + offs, mask=mask, other=0.0)
+        branch_coef = tl.load(branch_coef_ptr + cols, mask=mask, other=0.0)
+        residual_coef = tl.load(residual_coef_ptr + cols, mask=mask, other=0.0)
+        residual = branch_coef * branch + residual_coef * residual
+        tl.store(residual_out_ptr + offs, residual, mask=mask)
+        next_weight = tl.load(next_weight_ptr + cols, mask=mask, other=0.0)
+        rstd = tl.rsqrt(tl.sum(residual * residual, axis=0) / hidden_size + eps)
+        tl.store(
+            next_input_ptr + offs,
+            (residual * rstd * next_weight).to(next_input_ptr.dtype.element_ty),
+            mask=mask,
+        )
 
 
 def _residual_norm_impl(
@@ -70,6 +142,7 @@ def _residual_norm_impl(
     num_tokens, hidden_size = residual.shape
     if num_tokens == 0:
         return
+    block = triton.next_power_of_2(hidden_size)
     _residual_norm_kernel[(num_tokens,)](
         branch,
         shared,
@@ -84,8 +157,9 @@ def _residual_norm_impl(
         hidden_size,
         eps,
         HAS_SHARED=shared is not None,
-        BLOCK=triton.next_power_of_2(hidden_size),
-        num_warps=16,
+        BLOCK=block,
+        EVEN_HIDDEN=(hidden_size == block),
+        num_warps=8,
     )
 
 

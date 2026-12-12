@@ -359,10 +359,10 @@ class ErgoMoE(nn.Module):
 
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """The TP-sharded shared expert before its norm, on the rows of `x`."""
+        from .ops.norm import relu2_inplace
+
         up, _ = self.shared_up_proj(x)
-        # in place on the bf16 GEMM output: square_ rounds the fp32 square once,
-        # as ReLUSquaredActivation, in two launches where it takes four
-        shared, _ = self.shared_down_proj(up.relu_().square_())
+        shared, _ = self.shared_down_proj(relu2_inplace(up))
         return shared
 
     def _routed_experts(self, x: torch.Tensor) -> torch.Tensor:
@@ -472,9 +472,10 @@ class ErgoMoE(nn.Module):
         return routed, shared
 
 
-# Decode-size batches, where the shared expert's GEMMs leave the GPU underused;
-# larger batches run the two one after the other.
-_SHARED_STREAM_MAX_TOKENS = 256
+# Decode-size batches (including TP8 c32/c64 verify batches up to 512 tokens),
+# where the shared expert's GEMMs leave the GPU underused; larger batches run
+# the two one after the other (or overlap AR(shared) with routed).
+_SHARED_STREAM_MAX_TOKENS = 512
 
 
 def _ergo_moe_shared_stream(
