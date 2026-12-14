@@ -387,60 +387,68 @@ class ErgoMoE(nn.Module):
 
             if n > OVERLAP_SHARED_AR_MIN_ROWS and overlap_shared_ar_enabled():
                 shared = self._shared_expert(x)
-                from vllm.v1.worker.ubatching import dbo_enabled
+                from vllm.v1.worker.ubatching import (
+                    dbo_current_ubatch_id,
+                    dbo_enabled,
+                )
 
                 if dbo_enabled():
-                    # Launch AR(shared) on DBO's comm_stream WITHOUT yielding
-                    # to the other microbatch: all ranks enqueue AR1(A), AR1(B),
-                    # AR2(A), AR2(B), AR3(A), AR3(B) in deterministic FIFO order
-                    # on comm_stream while SHARED + ROUTED (~3.6ms) hides both
-                    # AR1/AR3 and AR2 (~1.84ms each) with no exposed bubble.
-                    from vllm.distributed import get_tp_group
+                    # Launch in-place AR(shared) into a per-ubatch persistent
+                    # buffer on DBO's comm_stream WITHOUT yielding (zero
+                    # record_stream allocator pinning across 63 layers).
                     from vllm.v1.worker.ubatching import (
                         dbo_switch_to_comm_sync,
                         dbo_switch_to_compute,
                     )
 
-                    compute_stream = torch.cuda.current_stream()
+                    dst = _get_prefill_shared_ar_buf(shared, dbo_current_ubatch_id())
+                    dst.copy_(shared)
                     dbo_switch_to_comm_sync()
-                    comm_stream = torch.cuda.current_stream()
-                    shared.record_stream(comm_stream)
-                    shared_ar = get_tp_group().device_communicator.all_reduce(
-                        shared
-                    )
-                    shared_ar.record_stream(compute_stream)
+                    _all_reduce_inplace_on_current_stream(dst)
                     dbo_switch_to_compute()
                     routed = self._routed_experts(x)
-                    return routed, shared_ar
+                    return routed, dst
                 if stream is not None:
-                    from vllm.distributed import get_tp_group
-
+                    # Copy into a single persistent per-device buffer on main
+                    # and run in-place AR on aux_stream alongside routed_experts.
+                    # Zero record_stream() -> zero 16 GiB allocator pinning.
+                    dst = _get_prefill_shared_ar_buf(shared, 0)
+                    dst.copy_(shared)
                     forked, joined = self._shared_events
                     main = torch.cuda.current_stream()
                     forked.record(main)
                     with torch.cuda.stream(stream):
                         forked.wait(stream)
-                        shared.record_stream(stream)
-                        shared_ar = get_tp_group().device_communicator.all_reduce(
-                            shared
-                        )
-                        shared_ar.record_stream(main)
+                        _all_reduce_inplace_on_current_stream(dst)
                         joined.record(stream)
                     routed = self._routed_experts(x)
                     joined.wait(main)
-                    return routed, shared_ar
+                    return routed, dst
                 shared = tensor_model_parallel_all_reduce(shared)
                 routed = self._routed_experts(x)
                 return routed, shared
             return self._routed_experts(x), self._shared_expert(x)
+        from ..amd.akr_boundary import (
+            OVERLAP_SHARED_AR_MIN_ROWS,
+            overlap_shared_ar_enabled,
+        )
+
+        overlap_ar = n > OVERLAP_SHARED_AR_MIN_ROWS and overlap_shared_ar_enabled()
         if stream is None:
-            return self._routed_experts(x), self._shared_expert(x)
+            shared = self._shared_expert(x)
+            if overlap_ar:
+                shared = tensor_model_parallel_all_reduce(shared)
+            return self._routed_experts(x), shared
         forked, joined = self._shared_events
         main = torch.cuda.current_stream()
         forked.record(main)
         with torch.cuda.stream(stream):
             forked.wait(stream)
             shared = self._shared_expert(x)
+            if overlap_ar:
+                shared = tensor_model_parallel_all_reduce(shared)
+                if not torch.cuda.is_current_stream_capturing():
+                    shared.record_stream(main)
             joined.record(stream)
         routed = self._routed_experts(x)
         joined.wait(main)
@@ -472,10 +480,43 @@ class ErgoMoE(nn.Module):
         return routed, shared
 
 
-# Decode-size batches (including TP8 c32/c64 verify batches up to 512 tokens),
+# Decode-size batches (including TP8 c64 K=8 verify batches up to 576 tokens),
 # where the shared expert's GEMMs leave the GPU underused; larger batches run
 # the two one after the other (or overlap AR(shared) with routed).
-_SHARED_STREAM_MAX_TOKENS = 512
+_SHARED_STREAM_MAX_TOKENS = 640
+
+# Persistent per-(device, slot) buffer for zero-alloc overlapped prefill
+# shared-expert all-reduce. Slot 0 is used outside DBO (and for ubatch 0);
+# slot 1 is used for DBO ubatch 1 so in-flight ubatches never alias.
+_PREFILL_SHARED_AR_BUFS: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _get_prefill_shared_ar_buf(
+    shared: torch.Tensor, slot: int = 0
+) -> torch.Tensor:
+    key = (shared.device.index, slot)
+    n, hidden = shared.shape
+    buf = _PREFILL_SHARED_AR_BUFS.get(key)
+    if (
+        buf is None
+        or buf.shape[0] < n
+        or buf.shape[1] != hidden
+        or buf.dtype != shared.dtype
+    ):
+        buf = torch.empty((n, hidden), dtype=shared.dtype, device=shared.device)
+        _PREFILL_SHARED_AR_BUFS[key] = buf
+    return buf[:n]
+
+
+def _all_reduce_inplace_on_current_stream(buf: torch.Tensor) -> None:
+    from vllm.distributed import get_tp_group
+
+    tp = get_tp_group()
+    pynccl = getattr(tp.device_communicator, "pynccl_comm", None)
+    if pynccl is not None and not pynccl.disabled:
+        pynccl.all_reduce(buf, out_tensor=buf)
+    else:
+        torch.distributed.all_reduce(buf, group=tp.device_group)
 
 
 def _ergo_moe_shared_stream(

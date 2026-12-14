@@ -56,6 +56,12 @@ def _kv_connector_enabled() -> bool:
 _LONG_PREFILL_QUERY_LEN = int(
     os.environ.get("VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN", "8192")
 )
+# In a mixed decode+prefill batch, sequences with query_len <= this threshold
+# are split into their own unified_attention call so they keep the fast decode
+# kernel instead of falling into the prefill path (2.2-2.7x faster at B=60).
+_MIXED_DECODE_MAX_Q_LEN = int(
+    os.environ.get("VLLM_ROCM_AITER_MIXED_DECODE_MAX_Q_LEN", "16")
+)
 
 
 @dataclass
@@ -65,6 +71,19 @@ class RocmAiterUnifiedAttentionMetadata(RocmAttentionMetadata):
     # longest query of the sequences before them.
     long_prefill_starts: list[int] | None = None
     head_max_query_len: int = 0
+    # Split mixed decode+prefill batches (leading decode rows <= 16 q_len,
+    # followed by prefill rows > 16 q_len) into two unified_attention calls.
+    mixed_decode_num_reqs: int = 0
+    mixed_decode_num_tokens: int = 0
+    mixed_decode_max_q_len: int = 0
+    mixed_decode_max_seq_len: int = 0
+    mixed_prefill_cu_seqlens_q: torch.Tensor | None = None
+    mixed_prefill_max_seq_len: int = 0
+    # Cached per-step length-balanced workgroup map shared across all global
+    # full-attention layers using FlyDSL gqa_verify_hd128: (is_capturing, map).
+    verify_hd128_map: (
+        tuple[bool, tuple[int, int, torch.Tensor, torch.Tensor]] | None
+    ) = None
 
 
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
@@ -97,6 +116,29 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
                 metadata.head_max_query_len = (
                     int(starts[: first + 1].diff().max()) if first else 0
                 )
+        if not fast_build and _MIXED_DECODE_MAX_Q_LEN > 0 and base.max_query_len > _MIXED_DECODE_MAX_Q_LEN:
+            num_reqs = common_attn_metadata.num_reqs
+            starts = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
+            q_lens = starts.diff()
+            num_dec = 0
+            while num_dec < num_reqs and int(q_lens[num_dec]) <= _MIXED_DECODE_MAX_Q_LEN:
+                num_dec += 1
+            if 0 < num_dec < num_reqs:
+                dec_toks = int(starts[num_dec])
+                metadata.mixed_decode_num_reqs = num_dec
+                metadata.mixed_decode_num_tokens = dec_toks
+                metadata.mixed_decode_max_q_len = int(q_lens[:num_dec].max())
+                metadata.mixed_prefill_cu_seqlens_q = (
+                    base.query_start_loc[num_dec : num_reqs + 1] - dec_toks
+                )
+                sl_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+                if sl_cpu is not None:
+                    sl_req = sl_cpu[:num_reqs]
+                    metadata.mixed_decode_max_seq_len = int(sl_req[:num_dec].max())
+                    metadata.mixed_prefill_max_seq_len = int(sl_req[num_dec:].max())
+                else:
+                    metadata.mixed_decode_max_seq_len = base.max_seq_len
+                    metadata.mixed_prefill_max_seq_len = base.max_seq_len
         return metadata
 
     def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
@@ -268,6 +310,26 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         self._use_shuffle_kv = (
             self._shuffle_kv_layout and self.attn_type != AttentionType.ENCODER_DECODER
         )
+        from vllm.v1.attention.ops.flydsl_kernels import gqa_verify_hd128
+
+        self._use_gqa_verify_hd128 = (
+            not self._use_shuffle_kv
+            and self.attn_type == AttentionType.DECODER
+            and gqa_verify_hd128.supports_layer(
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_size=head_size,
+                sliding_window=self.sliding_window,
+                alibi_slopes=self.alibi_slopes,
+                sinks=self.sinks,
+                logits_soft_cap=self.logits_soft_cap,
+                kv_cache_dtype=kv_cache_dtype,
+            )
+        )
+        if self._use_gqa_verify_hd128:
+            logger.info_once(
+                "Using FlyDSL length-balanced gqa_verify_hd128 for global FP8-KV verify"
+            )
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
@@ -312,8 +374,49 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         max_seqlen_k: int,
         block_table: torch.Tensor,
         output_scale: torch.Tensor | None = None,
+        attn_metadata: RocmAiterUnifiedAttentionMetadata | None = None,
     ) -> None:
         """AITER's causal unified attention over `attention_kv_views`."""
+        if (
+            self._use_gqa_verify_hd128
+            and output_scale is None
+            and 1 <= max_seqlen_q <= 9
+            and query.shape[0] == seqused_k.shape[0] * max_seqlen_q
+            and layer._k_scale is not None
+            and layer._v_scale is not None
+        ):
+            from vllm.v1.attention.ops.flydsl_kernels.gqa_verify_hd128 import (
+                fast_verify_hd128,
+            )
+
+            capturing = torch.cuda.is_current_stream_capturing()
+            cached = (
+                attn_metadata.verify_hd128_map
+                if attn_metadata is not None
+                else None
+            )
+            cached_map = (
+                cached[1]
+                if cached is not None and cached[0] == capturing
+                else None
+            )
+            res = fast_verify_hd128(
+                q=query,
+                k=key_cache,
+                v=value_cache,
+                out=output,
+                seq_lens=seqused_k,
+                block_table=block_table,
+                scale=self.scale,
+                k_scale=layer._k_scale,
+                v_scale=layer._v_scale,
+                query_len=max_seqlen_q,
+                cached_map=cached_map,
+            )
+            if res is not None:
+                if attn_metadata is not None and cached_map is None:
+                    attn_metadata.verify_hd128_map = (capturing, res)
+                return
         self.unified_attention(
             q=query,
             k=key_cache,
@@ -369,18 +472,48 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         num_reqs = attn_metadata.seq_lens.shape[0]
         first = num_reqs - (len(starts) - 1)
         if first:
-            self.causal_attention(
-                layer,
-                query[: starts[0]],
-                key_cache,
-                value_cache,
-                output[: starts[0]],
-                attn_metadata.query_start_loc[: first + 1],
-                attn_metadata.head_max_query_len,
-                attn_metadata.seq_lens[:first],
-                attn_metadata.max_seq_len,
-                attn_metadata.block_table[:first],
-            )
+            num_dec = getattr(attn_metadata, "mixed_decode_num_reqs", 0)
+            if 0 < num_dec < first:
+                dec_toks = attn_metadata.mixed_decode_num_tokens
+                self.causal_attention(
+                    layer,
+                    query[:dec_toks],
+                    key_cache,
+                    value_cache,
+                    output[:dec_toks],
+                    attn_metadata.query_start_loc[: num_dec + 1],
+                    attn_metadata.mixed_decode_max_q_len,
+                    attn_metadata.seq_lens[:num_dec],
+                    attn_metadata.mixed_decode_max_seq_len,
+                    attn_metadata.block_table[:num_dec],
+                    attn_metadata=attn_metadata,
+                )
+                self.causal_attention(
+                    layer,
+                    query[dec_toks : starts[0]],
+                    key_cache,
+                    value_cache,
+                    output[dec_toks : starts[0]],
+                    attn_metadata.mixed_prefill_cu_seqlens_q[: first - num_dec + 1],
+                    attn_metadata.head_max_query_len,
+                    attn_metadata.seq_lens[num_dec:first],
+                    attn_metadata.mixed_prefill_max_seq_len,
+                    attn_metadata.block_table[num_dec:first],
+                )
+            else:
+                self.causal_attention(
+                    layer,
+                    query[: starts[0]],
+                    key_cache,
+                    value_cache,
+                    output[: starts[0]],
+                    attn_metadata.query_start_loc[: first + 1],
+                    attn_metadata.head_max_query_len,
+                    attn_metadata.seq_lens[:first],
+                    attn_metadata.max_seq_len,
+                    attn_metadata.block_table[:first],
+                    attn_metadata=attn_metadata,
+                )
         from aiter import flash_attn_varlen_fp8_pertensor_func, flash_attn_varlen_func
 
         use_fp8_q = query.dtype == self.fp8_dtype
@@ -519,19 +652,53 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 attn_metadata,
             )
         elif attn_metadata.causal:
-            self.causal_attention(
-                layer,
-                query[:num_actual_tokens],
-                key_cache,
-                value_cache,
-                output[:num_actual_tokens],
-                cu_seqlens_q,
-                max_seqlen_q,
-                seqused_k,
-                max_seqlen_k,
-                block_table,
-                output_scale,
-            )
+            num_dec = getattr(attn_metadata, "mixed_decode_num_reqs", 0)
+            if num_dec > 0:
+                dec_toks = attn_metadata.mixed_decode_num_tokens
+                pref_cu_q = attn_metadata.mixed_prefill_cu_seqlens_q
+                num_reqs = num_dec + pref_cu_q.shape[0] - 1
+                self.causal_attention(
+                    layer,
+                    query[:dec_toks],
+                    key_cache,
+                    value_cache,
+                    output[:dec_toks],
+                    cu_seqlens_q[: num_dec + 1],
+                    attn_metadata.mixed_decode_max_q_len,
+                    seqused_k[:num_dec],
+                    attn_metadata.mixed_decode_max_seq_len,
+                    block_table[:num_dec],
+                    output_scale,
+                    attn_metadata=attn_metadata,
+                )
+                self.causal_attention(
+                    layer,
+                    query[dec_toks:num_actual_tokens],
+                    key_cache,
+                    value_cache,
+                    output[dec_toks:num_actual_tokens],
+                    pref_cu_q,
+                    max_seqlen_q,
+                    seqused_k[num_dec:num_reqs],
+                    attn_metadata.mixed_prefill_max_seq_len,
+                    block_table[num_dec:num_reqs],
+                    output_scale,
+                )
+            else:
+                self.causal_attention(
+                    layer,
+                    query[:num_actual_tokens],
+                    key_cache,
+                    value_cache,
+                    output[:num_actual_tokens],
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    seqused_k,
+                    max_seqlen_k,
+                    block_table,
+                    output_scale,
+                    attn_metadata=attn_metadata,
+                )
         else:
             # The aiter kernel is causal-only. Non-causal cross-attention
             # (ENCODER_DECODER, e.g. Whisper) falls back to the vLLM Triton

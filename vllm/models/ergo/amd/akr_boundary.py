@@ -19,10 +19,10 @@ from ..nvidia.ops.norm import _residual_norm_impl
 from .akr_routes import MAX_ROWS, ROUTES
 
 _COMMS: dict[int, object] = {}
-# Above CUDA-graph capture sizes (512) and fused-boundary rows (144),
-# ErgoMoE.shared_stream_forward can reduce `shared` ahead of `routed`
-# (overlapped on aux_stream, or yielded under DBO).
-OVERLAP_SHARED_AR_MIN_ROWS = 512
+# Above fused-boundary rows (144), ErgoMoE.shared_stream_forward reduces
+# `shared` concurrently with `routed` (on aux_stream for 145..640 decode
+# graphs and >640 non-DBO prefill, or on comm_stream under DBO).
+OVERLAP_SHARED_AR_MIN_ROWS = 144
 
 
 def overlap_shared_ar_enabled() -> bool:
