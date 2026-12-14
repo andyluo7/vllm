@@ -65,6 +65,7 @@ class RocmAiterUnifiedAttentionMetadata(RocmAttentionMetadata):
     # longest query of the sequences before them.
     long_prefill_starts: list[int] | None = None
     head_max_query_len: int = 0
+    long_prefill_kv_upper_bounds: list[int] | None = None
 
 
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
@@ -94,6 +95,16 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
                 first -= 1
             if first < num_reqs and not any(long[:first]):
                 metadata.long_prefill_starts = starts[first:].tolist()
+                bounds = common_attn_metadata.seq_lens_cpu_upper_bound
+                if (
+                    not fast_build
+                    and bounds is not None
+                    and bounds.device.type == "cpu"
+                    and bounds.shape[0] >= num_reqs
+                ):
+                    metadata.long_prefill_kv_upper_bounds = bounds[
+                        first:num_reqs
+                    ].tolist()
                 metadata.head_max_query_len = (
                     int(starts[: first + 1].diff().max()) if first else 0
                 )
@@ -106,6 +117,7 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> RocmAttentionMetadata:
         attn_metadata = self.build(0, common_attn_metadata)
+        attn_metadata.long_prefill_kv_upper_bounds = None
         # Avoid capturing the real maximum sequence length while preserving
         # query_start_loc, which unified attention consumes during replay.
         attn_metadata.seq_lens.fill_(1)
@@ -385,8 +397,14 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
 
         use_fp8_q = query.dtype == self.fp8_dtype
         block_size = key_cache.shape[1]
-        num_blocks = (attn_metadata.max_seq_len + block_size - 1) // block_size
+        bounds = None if use_fp8_q else attn_metadata.long_prefill_kv_upper_bounds
         for req, (start, end) in enumerate(zip(starts, starts[1:]), first):
+            kv_len = attn_metadata.max_seq_len
+            if bounds is not None:
+                bound = bounds[req - first]
+                if end - start <= bound <= kv_len:
+                    kv_len = bound
+            num_blocks = (kv_len + block_size - 1) // block_size
             blocks = attn_metadata.block_table[req, :num_blocks].long()
             keys = key_cache.index_select(0, blocks).flatten(0, 1)
             values = value_cache.index_select(0, blocks).flatten(0, 1)

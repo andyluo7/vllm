@@ -344,3 +344,67 @@ def test_aiter_unified_attn_fp8(
     )
     atol, rtol = FP8_TOL_BY_VARIANT[variant]
     _assert_matches_reference(case, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not current_platform.supports_fp8(), reason="requires FP8 KV cache")
+def test_bf16_long_prefill_gathers_only_requested_pages(monkeypatch):
+    _require_aiter()
+    import aiter
+
+    from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+        RocmAiterUnifiedAttentionImpl,
+        RocmAiterUnifiedAttentionMetadata,
+    )
+
+    set_random_seed(0)
+    case = _make_case(
+        seq_lens=[(8192, 8201), (8193, 16385)],
+        head_size=128,
+        block_size=64,
+        dtype=torch.bfloat16,
+        num_blocks=257,
+        kv_cache_dtype=FP8_DTYPE,
+    )
+    query = case["query"]
+    metadata = RocmAiterUnifiedAttentionMetadata(
+        num_actual_tokens=len(query),
+        max_query_len=8193,
+        query_start_loc=case["cu_seqlens_q"],
+        max_seq_len=16385,
+        seq_lens=case["seq_lens_tensor"],
+        block_table=case["block_tables"],
+        long_prefill_starts=[0, 8192, 16385],
+    )
+    impl = RocmAiterUnifiedAttentionImpl(
+        NUM_Q_HEADS, 128, case["scale"], 1, None, None, "fp8"
+    )
+    layer = torch.nn.Module()
+    set_default_quant_scales(layer, register_buffer=True)
+    launches = []
+    flash = aiter.flash_attn_varlen_func
+
+    def record(q, k, v, cu_q, cu_k, max_q, max_k, **kwargs):
+        launches.append((len(k), len(v), max_k))
+        return flash(q, k, v, cu_q, cu_k, max_q, max_k, **kwargs)
+
+    monkeypatch.setattr(aiter, "flash_attn_varlen_func", record)
+    outputs = []
+    for bounds in (None, [8201, 16385]):
+        metadata.long_prefill_kv_upper_bounds = bounds
+        output = torch.empty_like(query)
+        impl._attention_with_long_prefill(
+            layer,
+            query,
+            case["key_cache"][:, :, :1],
+            case["value_cache"][:, :, :1],
+            output,
+            metadata,
+        )
+        outputs.append(output)
+
+    assert launches == [(16448, 16448, 16385)] * 2 + [
+        (8256, 8256, 16385),
+        (16448, 16448, 16385),
+    ]
+    torch.testing.assert_close(*outputs, atol=0, rtol=0)
