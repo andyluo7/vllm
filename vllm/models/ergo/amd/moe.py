@@ -430,8 +430,10 @@ class ErgoMoE(nn.Module):
 
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """The TP-sharded shared expert before its norm, on the rows of `x`."""
+        from .ops.norm import relu2_inplace
+
         up, _ = self.shared_up_proj(x)
-        shared, _ = self.shared_down_proj(self.shared_act_fn(up))
+        shared, _ = self.shared_down_proj(relu2_inplace(up))
         return shared
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
