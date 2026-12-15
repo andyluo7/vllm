@@ -17,6 +17,7 @@ from vllm.distributed.communication_op import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
@@ -47,8 +48,10 @@ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils.torch_utils import aux_stream, direct_register_custom_op
 
 from ..configs import ErgoConfig
+from .akr_boundary import OVERLAP_SHARED_AR_MIN_ROWS, overlap_shared_ar_enabled
 from .norm import ErgoNormScale
 from .ops.moe import pack_routes, rocm_aiter_relu2_mxfp4_routes
 
@@ -230,8 +233,10 @@ class ErgoMoE(nn.Module):
         vllm_config: VllmConfig,
         config: ErgoConfig,
         prefix: str,
+        reduce_results: bool = True,
     ) -> None:
         super().__init__()
+        self.prefix = prefix
         hidden_size = config.hidden_size
         num_experts = config.num_experts
         assert config.moe_intermediate_size is not None
@@ -289,6 +294,7 @@ class ErgoMoE(nn.Module):
             router_logits_dtype=torch.float32,
             enable_eplb=enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
+            reduce_results=reduce_results,
             # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
             is_fused_checkpoint_transposed=not is_prequant_experts,
         )
@@ -354,12 +360,20 @@ class ErgoMoE(nn.Module):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
-            reduce_results=not self.tp_experts,
+            reduce_results=reduce_results and not self.tp_experts,
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
         self.shared_act_fn = ReLUSquaredActivation()
         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
+        # Overlap the shared expert (and above 144 rows, its all-reduce) on a
+        # second stream when the boundary reduces the partials.
+        self.use_shared_stream = (
+            not reduce_results and not self.tp_experts and not self.is_sequence_parallel
+        )
+        if self.use_shared_stream:
+            vllm_config.compilation_config.static_forward_context[prefix] = self
+            self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
@@ -434,9 +448,92 @@ class ErgoMoE(nn.Module):
         shared, _ = self.shared_down_proj(self.shared_act_fn(up))
         return shared
 
+    def _routed_experts(self, x: torch.Tensor) -> torch.Tensor:
+        """The routed output of `x` (no sequence parallelism)."""
+        router_logits, _ = self.gate(x)
+        return self.experts(hidden_states=x, router_logits=router_logits)
+
+    def shared_stream_forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward` with the shared expert on the auxiliary stream beside the
+        routed experts (inside `ergo_amd_moe_shared_stream`). For `n > 144`
+        when `VLLM_ROCM_ERGO_OVERLAP_SHARED_AR=1`, also overlaps the shared
+        expert's all-reduce with routed experts without `record_stream()`
+        allocator pinning on prefill."""
+        stream = aux_stream()
+        n = x.shape[0]
+        if n > _SHARED_STREAM_MAX_TOKENS:
+            if n > OVERLAP_SHARED_AR_MIN_ROWS and overlap_shared_ar_enabled():
+                shared = self._shared_expert(x)
+                from vllm.v1.worker import ubatching
+
+                dbo_switch_to_comm_sync = getattr(
+                    ubatching, "dbo_switch_to_comm_sync", None
+                )
+                dbo_switch_to_compute = getattr(
+                    ubatching, "dbo_switch_to_compute", None
+                )
+                if (
+                    ubatching.dbo_enabled()
+                    and dbo_switch_to_comm_sync is not None
+                    and dbo_switch_to_compute is not None
+                ):
+                    # Launch in-place AR(shared) into a per-ubatch persistent
+                    # buffer on DBO's comm_stream without yielding.
+                    dst = _get_prefill_shared_ar_buf(
+                        shared, ubatching.dbo_current_ubatch_id()
+                    )
+                    dst.copy_(shared)
+                    dbo_switch_to_comm_sync()
+                    _all_reduce_inplace_on_current_stream(dst)
+                    dbo_switch_to_compute()
+                    routed = self._routed_experts(x)
+                    return routed, dst
+                if stream is not None:
+                    dst = _get_prefill_shared_ar_buf(shared, 0)
+                    dst.copy_(shared)
+                    forked, joined = self._shared_events
+                    main = torch.cuda.current_stream()
+                    forked.record(main)
+                    with torch.cuda.stream(stream):
+                        forked.wait(stream)
+                        _all_reduce_inplace_on_current_stream(dst)
+                        joined.record(stream)
+                    routed = self._routed_experts(x)
+                    joined.wait(main)
+                    return routed, dst
+                shared = tensor_model_parallel_all_reduce(shared)
+                routed = self._routed_experts(x)
+                return routed, shared
+            return self._routed_experts(x), self._shared_expert(x)
+
+        overlap_ar = n > OVERLAP_SHARED_AR_MIN_ROWS and overlap_shared_ar_enabled()
+        if stream is None:
+            shared = self._shared_expert(x)
+            if overlap_ar:
+                shared = tensor_model_parallel_all_reduce(shared)
+            return self._routed_experts(x), shared
+        forked, joined = self._shared_events
+        main = torch.cuda.current_stream()
+        forked.record(main)
+        with torch.cuda.stream(stream):
+            forked.wait(stream)
+            shared = self._shared_expert(x)
+            if overlap_ar:
+                shared = tensor_model_parallel_all_reduce(shared)
+                if not torch.cuda.is_current_stream_capturing():
+                    shared.record_stream(main)
+            joined.record(stream)
+        routed = self._routed_experts(x)
+        joined.wait(main)
+        return routed, shared
+
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies."""
+        if self.use_shared_stream:
+            return torch.ops.vllm.ergo_amd_moe_shared_stream(x, self.prefix)
         shared = self._shared_expert(x)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
@@ -449,3 +546,60 @@ class ErgoMoE(nn.Module):
         if self.tp_experts:
             shared, self._tp_shared = self._tp_shared, None
         return routed, shared
+
+
+# Decode-size batches (including TP8 c64 K=8 verify batches up to 576 tokens),
+# where the shared expert's GEMMs leave the GPU underused; larger batches run
+# the two sequentially (or overlap AR(shared) with routed).
+_SHARED_STREAM_MAX_TOKENS = 640
+
+# Persistent per-(device, slot) buffer for zero-alloc overlapped prefill
+# shared-expert all-reduce. Slot 0 is used outside DBO (and for ubatch 0);
+# slot 1 is used for DBO ubatch 1 so in-flight ubatches never alias.
+_PREFILL_SHARED_AR_BUFS: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _get_prefill_shared_ar_buf(shared: torch.Tensor, slot: int = 0) -> torch.Tensor:
+    key = (shared.device.index, slot)
+    n, hidden = shared.shape
+    buf = _PREFILL_SHARED_AR_BUFS.get(key)
+    if (
+        buf is None
+        or buf.shape[0] < n
+        or buf.shape[1] != hidden
+        or buf.dtype != shared.dtype
+    ):
+        buf = torch.empty((n, hidden), dtype=shared.dtype, device=shared.device)
+        _PREFILL_SHARED_AR_BUFS[key] = buf
+    return buf[:n]
+
+
+def _all_reduce_inplace_on_current_stream(buf: torch.Tensor) -> None:
+    from vllm.distributed import get_tp_group
+
+    tp = get_tp_group()
+    pynccl = getattr(tp.device_communicator, "pynccl_comm", None)
+    if pynccl is not None and not pynccl.disabled:
+        pynccl.all_reduce(buf, out_tensor=buf)
+    else:
+        torch.distributed.all_reduce(buf, group=tp.device_group)
+
+
+def _ergo_amd_moe_shared_stream(
+    x: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    layer: ErgoMoE = get_forward_context().no_compile_layers[layer_name]
+    return layer.shared_stream_forward(x)
+
+
+def _ergo_amd_moe_shared_stream_fake(
+    x: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(x), torch.empty_like(x)
+
+
+direct_register_custom_op(
+    op_name="ergo_amd_moe_shared_stream",
+    op_func=_ergo_amd_moe_shared_stream,
+    fake_impl=_ergo_amd_moe_shared_stream_fake,
+)

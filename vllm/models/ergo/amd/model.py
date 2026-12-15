@@ -27,6 +27,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 
 from ..configs import ErgoConfig
+from . import akr_boundary
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
@@ -46,6 +47,14 @@ class ErgoDecoderLayer(nn.Module):
         eps = config.rms_norm_eps
         quant_config = vllm_config.quant_config
         linear_quant_config = non_expert_linear_quant_config(quant_config)
+        # MoE layers may return partials for the post-FFN boundary to
+        # all-reduce (amd_kernels route `allreduce_boundary`).
+        self._ffn_boundary = residual_norm
+        if config.is_moe_layer(layer_id) and akr_boundary.fuses(
+            vllm_config.parallel_config, hidden_size
+        ):
+            self._ffn_boundary = akr_boundary.allreduce_residual_norm
+        fused = self._ffn_boundary is not residual_norm
         self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.attention = ErgoAttention(
             config,
@@ -64,6 +73,7 @@ class ErgoDecoderLayer(nn.Module):
             self.feed_forward = ErgoMoE(
                 vllm_config,
                 config,
+                reduce_results=not fused,
                 prefix=f"{prefix}.feed_forward",
             )
         else:
@@ -74,6 +84,11 @@ class ErgoDecoderLayer(nn.Module):
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
+
+    def process_weights_after_loading(self) -> None:
+        if self._ffn_boundary is not residual_norm:
+            weight = self.post_ffn_norm.weight
+            akr_boundary.warm_up(weight.device, weight.shape[-1])
 
     def forward(
         self,
@@ -99,7 +114,7 @@ class ErgoDecoderLayer(nn.Module):
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         else:
             ffn_output = self.feed_forward(ffn_input)
-        return residual_norm(
+        return self._ffn_boundary(
             ffn_output,
             residual,
             self.post_ffn_norm.weight,
